@@ -1,0 +1,26 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: #09090b;
+    color: #f4f4f5;
+    font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+/* Smooth drag feedback and subtle styling for Plotly vector canvases */
+.vector-plot-canvas .js-plotly-plot .nsewdrag {
+  cursor: grab;
+}
+
+.vector-plot-canvas .js-plotly-plot .nsewdrag:active {
+  cursor: grabbing;
+}
+
+.vector-plot-canvas .js-plotly-plot .hoverlayer .hovertext path {
+  rx: 6px;
+}

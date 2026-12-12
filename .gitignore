@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+*.egg-info/
+
+# Frontend / Node
+node_modules/
+frontend/dist/
+frontend/dist-ssr/
+frontend/.vite/
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Local storage & generated data (do not commit vectors, docs, or experiments)
+storage/
+
+# Environment & secrets
+.env
+.env.local
+*.local
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
