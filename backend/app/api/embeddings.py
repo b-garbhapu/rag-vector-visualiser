@@ -13,6 +13,8 @@ from app.models.embedding import (
     EmbeddingModelsResponse,
     GenerateEmbeddingsRequest,
     GenerateEmbeddingsResponse,
+    RenameCollectionRequest,
+    RenameCollectionResponse,
 )
 from app.services.document_service import DocumentNotFoundError, DocumentService
 from app.services.ollama_service import (
@@ -40,9 +42,60 @@ def get_ollama_service() -> OllamaService:
     return OllamaService()
 
 
+def get_store_for_backend(backend: str) -> VectorStore:
+    """Instantiate a specific VectorStore backend ('numpy', 'chroma', or 'qdrant')."""
+    normalized = backend.strip().lower()
+    if normalized == "chroma":
+        from app.vector_store.chroma_store import ChromaVectorStore
+
+        return ChromaVectorStore()
+    if normalized == "qdrant":
+        from app.vector_store.qdrant_store import QdrantVectorStore
+
+        return QdrantVectorStore()
+    return LocalNumpyVectorStore()
+
+
 def get_vector_store() -> VectorStore:
     """Dependency provider for the active VectorStore implementation."""
-    return LocalNumpyVectorStore()
+    return get_store_for_backend(settings.VECTOR_STORE_BACKEND)
+
+
+def _all_backends() -> tuple[str, ...]:
+    return ("numpy", "chroma", "qdrant")
+
+
+def _backend_name_for_store(store: VectorStore) -> str:
+    cls_name = store.__class__.__name__
+    if cls_name == "ChromaVectorStore":
+        return "chroma"
+    if cls_name == "QdrantVectorStore":
+        return "qdrant"
+    return "numpy"
+
+
+def resolve_collection_store(
+    collection_name: str,
+    primary_store: VectorStore,
+) -> VectorStore:
+    """Return the store that holds collection_name (checking primary first, then all other backends)."""
+    try:
+        primary_store.get_collection(collection_name)
+        return primary_store
+    except CollectionNotFoundError:
+        pass
+
+    primary_name = _backend_name_for_store(primary_store)
+    for backend in _all_backends():
+        if backend == primary_name:
+            continue
+        alt_store = get_store_for_backend(backend)
+        try:
+            alt_store.get_collection(collection_name)
+            return alt_store
+        except CollectionNotFoundError:
+            continue
+    return primary_store
 
 
 @router.get("/models", response_model=EmbeddingModelsResponse)
@@ -71,8 +124,23 @@ async def list_embedding_models(
 async def list_collections(
     vector_store: VectorStore = Depends(get_vector_store),
 ) -> CollectionListResponse:
-    """List all persisted vector collections."""
-    collections = vector_store.list_collections()
+    """List persisted vector collections from Local NumPy, ChromaDB, and Qdrant."""
+    seen: set[tuple[str, str]] = set()
+    collections = []
+
+    primary_name = _backend_name_for_store(vector_store)
+    stores: list[VectorStore] = [vector_store] + [
+        get_store_for_backend(b) for b in _all_backends() if b != primary_name
+    ]
+
+    for store in stores:
+        for col in store.list_collections():
+            key = (col.vector_backend, col.collection_name)
+            if key not in seen:
+                seen.add(key)
+                collections.append(col)
+
+    collections.sort(key=lambda c: c.created_at, reverse=True)
     return CollectionListResponse(collections=collections, total=len(collections))
 
 
@@ -81,13 +149,46 @@ async def delete_collection(
     collection_name: str,
     vector_store: VectorStore = Depends(get_vector_store),
 ) -> dict[str, str | bool]:
-    """Delete a vector collection."""
+    """Delete a vector collection from whichever backend holds it."""
+    target_store = resolve_collection_store(collection_name, vector_store)
     try:
-        vector_store.delete_collection(collection_name)
+        target_store.delete_collection(collection_name)
     except CollectionNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     VectorProjector().invalidate_collection(sanitize_collection_name(collection_name))
     return {"deleted": True, "collection_name": collection_name}
+
+
+@router.patch(
+    "/collections/{collection_name}/rename",
+    response_model=RenameCollectionResponse,
+)
+async def rename_collection(
+    collection_name: str,
+    request: RenameCollectionRequest,
+    vector_store: VectorStore = Depends(get_vector_store),
+) -> RenameCollectionResponse:
+    """Rename a regular vector collection (experiment collections are protected)."""
+    if sanitize_collection_name(collection_name).startswith("exp_"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Experiment collections (exp_*) cannot be renamed.",
+        )
+    if sanitize_collection_name(request.new_name).startswith("exp_"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Collection names cannot start with the reserved 'exp_' prefix.",
+        )
+    target_store = resolve_collection_store(collection_name, vector_store)
+    try:
+        updated = target_store.rename_collection(collection_name, request.new_name)
+    except CollectionNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+    VectorProjector().invalidate_collection(sanitize_collection_name(collection_name))
+    return RenameCollectionResponse(old_name=collection_name, collection=updated)
 
 
 @router.delete(
@@ -100,8 +201,9 @@ async def delete_document_from_collection(
     vector_store: VectorStore = Depends(get_vector_store),
 ) -> DeleteCollectionDocumentResponse:
     """Remove only one document's vectors from a collection (or delete collection if empty)."""
+    target_store = resolve_collection_store(collection_name, vector_store)
     try:
-        updated = vector_store.delete_document_vectors(collection_name, document_id)
+        updated = target_store.delete_document_vectors(collection_name, document_id)
     except (CollectionNotFoundError, DocumentNotInCollectionError) as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
@@ -123,23 +225,33 @@ async def generate_embeddings(
     vector_store: VectorStore = Depends(get_vector_store),
 ) -> GenerateEmbeddingsResponse:
     """Generate embeddings for ingested document chunks and store them in a collection."""
-    target_doc_ids = request.document_ids
-    if not target_doc_ids:
-        target_doc_ids = [doc.document_id for doc in doc_service.list_documents()]
-
-    if not target_doc_ids:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No documents available to embed. Upload a Markdown file first.",
-        )
-
     all_chunks: list[ChunkItem] = []
-    for doc_id in target_doc_ids:
-        try:
-            _, chunks = doc_service.get_document_and_chunks(doc_id)
-        except DocumentNotFoundError as exc:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-        all_chunks.extend(chunks)
+    if request.chunk_set_ids:
+        for cs_id in request.chunk_set_ids:
+            try:
+                _, chunks = doc_service.get_chunk_set(cs_id)
+            except DocumentNotFoundError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+                ) from exc
+            all_chunks.extend(chunks)
+    else:
+        target_doc_ids = request.document_ids
+        if not target_doc_ids:
+            target_doc_ids = [doc.document_id for doc in doc_service.list_documents()]
+
+        if not target_doc_ids:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No documents available to embed. Upload a document first.",
+            )
+
+        for doc_id in target_doc_ids:
+            try:
+                _, chunks = doc_service.get_document_and_chunks(doc_id)
+            except DocumentNotFoundError as exc:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+            all_chunks.extend(chunks)
 
     if not all_chunks:
         raise HTTPException(
@@ -159,12 +271,17 @@ async def generate_embeddings(
     except OllamaModelError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
+    target_store = (
+        get_store_for_backend(request.vector_backend)
+        if request.vector_backend
+        else vector_store
+    )
     if request.collection_name and request.collection_name.strip():
         collection_name = request.collection_name.strip()
     else:
         base_name = f"col_{sanitize_collection_name(request.model)}"
         if request.create_new_collection:
-            existing_names = {c.collection_name for c in vector_store.list_collections()}
+            existing_names = {c.collection_name for c in target_store.list_collections()}
             collection_name = base_name
             suffix = 2
             while collection_name in existing_names:
@@ -190,7 +307,7 @@ async def generate_embeddings(
     ]
 
     try:
-        collection = vector_store.upsert_vectors(
+        collection = target_store.upsert_vectors(
             collection_name=collection_name,
             embedding_model=request.model,
             records=records,

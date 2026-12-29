@@ -25,8 +25,8 @@ client = TestClient(app)
 
 
 def test_embeddings_models_endpoint_when_connected() -> None:
-    mock_request = httpx.Request("GET", "http://localhost:11434/api/tags")
-    mock_response = httpx.Response(
+    tags_request = httpx.Request("GET", "http://localhost:11434/api/tags")
+    tags_response = httpx.Response(
         200,
         json={
             "models": [
@@ -35,15 +35,75 @@ def test_embeddings_models_endpoint_when_connected() -> None:
                     "size": 274302450,
                     "digest": "abc123",
                     "details": {"family": "nomic-bert", "parameter_size": "137M"},
+                },
+                {
+                    "name": "qwen3.5:9b",
+                    "size": 5000000000,
+                    "digest": "def456",
+                    "details": {"family": "qwen35", "parameter_size": "9B"},
+                },
+            ]
+        },
+        request=tags_request,
+    )
+
+    async def fake_post(url: str, json: dict[str, object]) -> httpx.Response:
+        model_name = json.get("model")
+        req = httpx.Request("POST", url)
+        if model_name == "nomic-embed-text:latest":
+            return httpx.Response(200, json={"capabilities": ["embedding"]}, request=req)
+        return httpx.Response(
+            200,
+            json={"capabilities": ["completion", "tools"]},
+            request=req,
+        )
+
+    with patch("app.services.ollama_service.httpx.AsyncClient") as mock_client_cls:
+        mock_client = mock_client_cls.return_value.__aenter__.return_value
+        mock_client.get = AsyncMock(return_value=tags_response)
+        mock_client.post = AsyncMock(side_effect=fake_post)
+
+        res = client.get("/api/embeddings/models")
+
+    assert res.status_code == 200
+    data = res.json()
+    assert data["connected"] is True
+    assert len(data["models"]) == 2
+    embed_model = data["models"][0]
+    assert embed_model["name"] == "nomic-embed-text:latest"
+    assert embed_model["family"] == "nomic-bert"
+    assert embed_model["capabilities"] == ["embedding"]
+    assert embed_model["supports_embedding"] is True
+    assert embed_model["supports_completion"] is False
+
+    llm_model = data["models"][1]
+    assert llm_model["name"] == "qwen3.5:9b"
+    assert llm_model["capabilities"] == ["completion", "tools"]
+    assert llm_model["supports_embedding"] is False
+    assert llm_model["supports_completion"] is True
+
+
+def test_embeddings_models_graceful_when_show_fails() -> None:
+    tags_request = httpx.Request("GET", "http://localhost:11434/api/tags")
+    tags_response = httpx.Response(
+        200,
+        json={
+            "models": [
+                {
+                    "name": "custom-model:latest",
+                    "size": 1234,
+                    "digest": "xyz",
+                    "details": {},
                 }
             ]
         },
-        request=mock_request,
+        request=tags_request,
     )
 
     with patch("app.services.ollama_service.httpx.AsyncClient") as mock_client_cls:
         mock_client = mock_client_cls.return_value.__aenter__.return_value
-        mock_client.get = AsyncMock(return_value=mock_response)
+        mock_client.get = AsyncMock(return_value=tags_response)
+        mock_client.post = AsyncMock(side_effect=httpx.ConnectError("show failed"))
 
         res = client.get("/api/embeddings/models")
 
@@ -51,8 +111,9 @@ def test_embeddings_models_endpoint_when_connected() -> None:
     data = res.json()
     assert data["connected"] is True
     assert len(data["models"]) == 1
-    assert data["models"][0]["name"] == "nomic-embed-text:latest"
-    assert data["models"][0]["family"] == "nomic-bert"
+    assert data["models"][0]["capabilities"] == []
+    assert data["models"][0]["supports_embedding"] is False
+    assert data["models"][0]["supports_completion"] is False
 
 
 def test_embeddings_models_endpoint_when_offline() -> None:

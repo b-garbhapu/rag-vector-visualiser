@@ -22,7 +22,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'models', label: 'Model Config', icon: Cpu },
   { id: 'vector-explorer', label: 'Vector Explorer', icon: ScatterChart },
   { id: 'semantic-search', label: 'Semantic Search', icon: Search },
-  { id: 'experiments', label: 'Experiments', icon: FlaskConical },
+  { id: 'experiments', label: 'Comparisons', icon: FlaskConical },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 

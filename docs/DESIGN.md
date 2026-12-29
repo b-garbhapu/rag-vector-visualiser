@@ -3,8 +3,8 @@
 ## Technical Design Document
 
 **Project name:** `rag-vector-visualiser`  
-**Version:** 0.1.0  
-**Status:** Initial design  
+**Version:** 2.0.0  
+**Status:** Active (unified pipeline, hybrid search, streaming RAG & history replay)  
 **Architecture:** React frontend + Python backend  
 **Deployment:** Local-first  
 **Primary AI infrastructure:** Ollama
@@ -108,7 +108,7 @@ The frontend must be designed as a **modern, polished developer tool**. Avoid th
 | LLM | `qwen3.5-9b-coder:latest` |
 | Embedding model candidates | `nomic-embed-text`, `embeddinggemma` |
 
-The application must **discover available models dynamically through Ollama**. Do not hardcode model names throughout the application. The user should be able to select the model assigned to each role.
+The application must **discover available models dynamically through Ollama** (`/api/tags` and `/api/show` capabilities: `embedding`, `completion`, with an `Unclassified` fallback). Do not hardcode model names throughout the application. The user should be able to select the model assigned to each role.
 
 **Supported roles:** Document embedding, Query embedding, Answer generation, Optional reranking.
 
@@ -116,9 +116,13 @@ The application must **discover available models dynamically through Ollama**. D
 
 ### 2.4 Vector Database
 
-**Initial candidates:** ChromaDB, Qdrant
+**Implemented backends:**
+- **`LocalNumpyVectorStore`** (default) — `.npy` float32 matrices + companion `.json` metadata under `storage/vectors/` with exact brute-force cosine similarity.
+- **`ChromaVectorStore`** — embedded persistent ChromaDB under `storage/chroma/` with cosine HNSW search and tunable `hnsw:search_ef`, `hnsw:construction_ef`, and `hnsw:M` parameters.
 
-The vector storage layer must be **abstracted behind a common interface**. This should allow changing the underlying vector database without modifying ingestion, retrieval or frontend code.
+**Future candidate:** Qdrant
+
+The vector storage layer is **abstracted behind a common `VectorStore` interface** (`base.py`), switchable live from **Settings** (`VECTOR_STORE_BACKEND`) without modifying ingestion, retrieval, or frontend code.
 
 ## 3. Application Architecture
 
@@ -229,9 +233,9 @@ Collection management.
 
 #### 4.1 Supported Input
 
-**Initial version:** Markdown (`.md`)
+**Supported formats:** Markdown (`.md`), plain text (`.txt`), HTML (`.html`, `.htm`), Word (`.docx`), and PDF (`.pdf`).
 
-**Future possibilities:** PDF, TXT, HTML, DOCX
+All formats are normalized into clean Markdown via `backend/app/services/document_parsers.py` (BeautifulSoup for HTML, `python-docx` preserving headings/lists/tables in order for DOCX, and PyMuPDF / `pymupdf4llm` with page fallback and scanned-PDF detection for PDF) so every format flows through the exact same chunking and retrieval pipeline.
 
 #### 4.2 Initial Document Limits
 
@@ -261,17 +265,19 @@ The Markdown parser should preserve:
 
 Each chunk must retain a reference to its original document and section.
 
-#### 4.4 Chunking Strategies
+#### 4.4 Chunking Strategies & Named Chunk Sets
 
-Implement three initial strategies:
+Each uploaded document can have **one or more named Chunk Sets** (`storage/chunk_sets/`, plus its initial upload chunk set under `storage/metadata/`) without re-uploading the source file. Every chunk set carries an optional custom label and a consistent inline identity (`doc-id · strategy · min–maxt · ovl · count chunks`).
 
-**Strategy 1: Fixed-size chunking** - Split documents based on token count. Support configurable overlap.
+**Implemented strategies (7):**
 
-**Strategy 2: Markdown-aware chunking** - Use Markdown structure to identify logical boundaries. Prefer headings, subheadings, paragraphs, lists, code blocks.
-
-**Strategy 3: Recursive chunking** - Attempt to split oversized sections using progressively smaller logical boundaries. Avoid breaking sentences or code blocks unnecessarily.
-
-**Default strategy:** Markdown-aware recursive chunking. The user must be able to switch strategies and compare their impact on retrieval.
+1. **`markdown_recursive` (default)** — Markdown structure first, merges undersized sections, recursively splits oversized sections.
+2. **`markdown_aware`** — Splits on Markdown headings, paragraphs, lists, and code blocks up to `max_tokens`.
+3. **`fixed_size`** — Fixed token-budget sliding window with configurable overlap.
+4. **`sentence_window`** — Groups whole sentences up to `max_tokens` with sentence-level overlap (never splits mid-sentence).
+5. **`contextual_headers`** — Tracks full Markdown heading hierarchy (`H1 > H2 > H3`) and prepends `[Context: ...]` to each chunk.
+6. **`parent_child`** — Hierarchical splitting into larger parent sections and smaller child chunks labeled with their parent heading.
+7. **`semantic`** — Async Ollama embedding strategy that computes adjacent-sentence cosine similarity and splits at topic shifts (≤ 25th percentile) while respecting `min_tokens` and `max_tokens`.
 
 ## 5. Embedding Generation
 
@@ -438,6 +444,7 @@ Provide a search interface accepting:
 - Questions
 - Natural language prompts
 - Longer text queries
+- **Voice input** via the browser's Web Speech API (`VoiceInputButton.tsx`)
 
 ### 8.2 Retrieval Configuration
 
@@ -445,13 +452,27 @@ Initial defaults:
 
 | Setting | Default |
 |---------|---------|
-| Similarity metric | Cosine |
+| Similarity metric | Cosine (exact full scan in NumPy; HNSW in ChromaDB) |
 | Top K | 10 |
-| Minimum similarity | Disabled |
-| Retrieval type | Vector search |
+| Minimum similarity | `0.00` (off) — adjustable via real-time **`Min sim` slider** (client-side live filtering across Rankings, graph highlights/rays, and RAG context) |
+| Retrieval type | **`Vector`**, **`BM25`** (keyword), or **`Hybrid`** (`α × vector + (1 − α) × bm25_norm`, default `α = 0.7`) |
 | Embedding model | Collection-compatible model |
 
-The user must be able to adjust Top K.
+The user must be able to adjust Top K, search mode (`Vector` / `BM25` / `Hybrid`), `α`, and `Min sim`.
+
+```text
+Your query
+   │
+   ├──► [BM25]   Keyword scorer (exact word matching over chunk text)
+   │
+   └──► [Vector] Your collection's cosine search
+                 ├── numpy        → exact full scan
+                 ├── chroma       → HNSW graph search
+                 └── qdrant local → exact full scan
+   │
+   ▼
+[Hybrid] Blends BOTH: α × vector_score + (1 − α) × bm25_norm
+```
 
 ### 8.3 Query Processing
 
@@ -635,39 +656,25 @@ Display:
 - Model roles
 - Model compatibility warnings
 
-## 11. Experiment Management
+## 11. Experiments & Side-by-Side Collection Comparisons
 
-Experiments are an important part of the application. An experiment should capture:
-- Source documents
-- Document versions
-- Chunking strategy
-- Chunk size
-- Overlap
-- Embedding model
-- Embedding model version
-- Vector collection
-- Projection algorithm
-- Retrieval configuration
-- Query history
-- Retrieval results
+The application follows a single unified workflow rather than maintaining duplicate hidden `exp_*` collections:
 
-Allow users to create multiple experiments using the same source documents.
+```text
+Documents (.md/.txt/.html/.docx/.pdf)
+  → Named Chunk Sets (7 strategies, multiple per document)
+    → Vector Collections (mandatory new name OR add to existing compatible collection)
+      → Explore, Search & Compare Side by Side
+```
 
-**Example:**
+On the **Experiments & Comparisons** page, users select any **2–4 vector collections**, inspect their chunks inline (**`View chunks`**), submit a typed or spoken query, adjust the real-time **`Min sim`** slider, and compare:
+- Real `chunking_strategy` (or `mixed (...)`)
+- Embedding model & dimensions
+- `Top` / `Avg` cosine similarity scores & ranked chunks
+- Pairwise **Top-K Overlap (Jaccard)** similarity: `|A ∩ B| ÷ |A ∪ B|` (shared chunk IDs ÷ total unique chunk IDs across both runs, from `0%` = disjoint to `100%` = identical sets; ignores ranking order and scores)
+- Optional per-collection grounded LLM answers with verified `[N]` citations and expandable **Context Used**
 
-**Experiment A:**
-- Markdown-aware chunking
-- 800-token chunks
-- 120-token overlap
-- nomic-embed-text
-
-**Experiment B:**
-- Recursive chunking
-- 500-token chunks
-- 80-token overlap
-- embeddinggemma
-
-Allow comparison of retrieval results between experiments. Never mix vectors from incompatible embedding spaces.
+Never mix vectors from incompatible embedding spaces.
 
 ## 12. Project Structure
 
@@ -740,19 +747,31 @@ Initial REST API endpoints:
 - `GET /api/models`
 - `GET /api/config`
 
-#### Documents
-- `POST   /api/documents/upload`
+#### Documents & Chunk Sets
+- `POST   /api/documents/upload` (supports `.md`, `.txt`, `.html`, `.htm`, `.docx`, `.pdf`, optional `chunk_set_label` & `embedding_model` for `semantic`)
 - `GET    /api/documents`
 - `GET    /api/documents/{document_id}`
 - `DELETE /api/documents/{document_id}`
-- `POST   /api/documents/{document_id}/index`
 - `GET    /api/documents/{document_id}/chunks`
+- `GET    /api/documents/chunk-sets`
+- `GET    /api/documents/chunk-sets/{chunk_set_id}`
+- `GET    /api/documents/{document_id}/chunk-sets`
+- `POST   /api/documents/{document_id}/chunk-sets`
+- `DELETE /api/documents/{document_id}/chunk-sets/{chunk_set_id}`
 
-#### Embeddings
-- `GET  /api/embeddings/models`
-- `POST /api/embeddings/generate`
-- `GET  /api/embeddings/collections`
-- `POST /api/embeddings/reindex`
+#### Embeddings & Collections
+- `GET    /api/embeddings/models` (includes `/api/show` capabilities)
+- `POST   /api/embeddings/generate` (accepts `chunk_set_ids` or `document_ids`)
+- `GET    /api/embeddings/collections`
+- `PATCH  /api/embeddings/collections/{collection_name}/rename`
+- `DELETE /api/embeddings/collections/{collection_name}`
+- `DELETE /api/embeddings/collections/{collection_name}/documents/{document_id}`
+
+#### Mini-Wiki Glossary
+- `GET    /api/wiki`
+- `PUT    /api/wiki/{term_key}`
+- `DELETE /api/wiki/{term_key}`
+- `POST   /api/wiki/reset`
 
 #### Vector visualisation
 - `GET  /api/vectors/points`

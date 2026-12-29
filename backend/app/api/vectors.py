@@ -4,7 +4,7 @@ Vector projection (PCA/UMAP) and point-inspection endpoints.
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from app.api.embeddings import get_vector_store
+from app.api.embeddings import get_vector_store, resolve_collection_store
 from app.models.vector import (
     NeighborChunkItem,
     ProjectionAlgorithm,
@@ -31,9 +31,10 @@ def _compute_projection(
     vector_store: VectorStore,
     projector: VectorProjector,
 ) -> ProjectionResponse:
+    target_store = resolve_collection_store(collection_name, vector_store)
     try:
-        meta = vector_store.get_collection(collection_name)
-        records = vector_store.get_collection_vectors(collection_name)
+        meta = target_store.get_collection(collection_name)
+        records = target_store.get_collection_vectors(collection_name)
     except CollectionNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
@@ -99,9 +100,10 @@ async def get_vector_chunk_detail(
     vector_store: VectorStore = Depends(get_vector_store),
 ) -> VectorChunkDetailResponse:
     """Return full chunk text and metadata for a selected point in a collection."""
+    target_store = resolve_collection_store(collection_name, vector_store)
     try:
-        meta = vector_store.get_collection(collection_name)
-        records = vector_store.get_collection_vectors(collection_name)
+        meta = target_store.get_collection(collection_name)
+        records = target_store.get_collection_vectors(collection_name)
     except CollectionNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
@@ -112,7 +114,7 @@ async def get_vector_chunk_detail(
             detail=f"Chunk '{chunk_id}' not found in collection '{collection_name}'.",
         )
 
-    hits = vector_store.query_vectors(
+    hits = target_store.query_vectors(
         collection_name=collection_name,
         query_vector=target.vector,
         top_k=6,

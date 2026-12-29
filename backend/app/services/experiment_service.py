@@ -12,13 +12,18 @@ from uuid import uuid4
 
 from app.config import settings
 from app.models.experiment import (
+    ComparisonTarget,
     ExperimentComparisonEntry,
     ExperimentCreateRequest,
     ExperimentRecord,
 )
 from app.models.generation import CitationItem, GenerateResponse
 from app.models.search import SearchResultItem
-from app.services.chunking_strategies import get_chunking_strategy
+from app.services.bm25 import compute_bm25_scores, normalize_scores
+from app.services.chunking_strategies import (
+    get_chunking_strategy,
+    semantic_chunk_text,
+)
 from app.services.document_service import DocumentService
 from app.services.ollama_service import OllamaService
 from app.services.rag_service import synthesize_grounded_answer
@@ -75,25 +80,39 @@ class ExperimentService:
                 "No documents available. Upload at least one Markdown file first."
             )
 
-        try:
-            chunker = get_chunking_strategy(
-                strategy_name=request.chunking_strategy,
-                min_tokens=request.min_tokens,
-                max_tokens=request.max_tokens,
-                overlap=request.overlap,
-            )
-        except ValueError as exc:
-            raise ExperimentValidationError(str(exc)) from exc
+        use_semantic = request.chunking_strategy == "semantic"
+        chunker = None
+        if not use_semantic:
+            try:
+                chunker = get_chunking_strategy(
+                    strategy_name=request.chunking_strategy,
+                    min_tokens=request.min_tokens,
+                    max_tokens=request.max_tokens,
+                    overlap=request.overlap,
+                )
+            except ValueError as exc:
+                raise ExperimentValidationError(str(exc)) from exc
 
         experiment_id = f"exp-{uuid4().hex[:10]}"
-        collection_name = f"exp_{experiment_id.replace('-', '_')}"
+        collection_name = experiment_id.replace("-", "_")
 
         filenames: list[str] = []
         staged_chunks: list[dict] = []
         for doc_id in target_doc_ids:
             doc_meta, raw_text = doc_service.get_document_text(doc_id)
             filenames.append(doc_meta.filename)
-            raw_chunks = chunker.chunk(raw_text)
+            if use_semantic:
+                raw_chunks = await semantic_chunk_text(
+                    markdown_content=raw_text,
+                    ollama=ollama,
+                    embedding_model=request.embedding_model,
+                    min_tokens=request.min_tokens,
+                    max_tokens=request.max_tokens,
+                    overlap=request.overlap,
+                )
+            else:
+                assert chunker is not None
+                raw_chunks = chunker.chunk(raw_text)
             for item in raw_chunks:
                 staged_chunks.append(
                     {
@@ -213,23 +232,87 @@ class ExperimentService:
         ollama: OllamaService,
         vector_store: VectorStore,
         llm_model: str | None = None,
+        collection_names: list[str] | None = None,
+        targets: list[ComparisonTarget] | None = None,
     ) -> list[ExperimentComparisonEntry]:
-        """Run the same query across multiple experiments without mixing embedding spaces."""
+        """Run the same query across multiple experiments and/or (collection, mode) targets."""
         query_text = query.strip()
         if not query_text:
             raise ExperimentValidationError("Comparison query cannot be empty.")
 
         unique_ids = list(dict.fromkeys(experiment_ids))
-        if len(unique_ids) < 2:
+        resolved_targets: list[ComparisonTarget] = list(targets or [])
+        for col_name in dict.fromkeys(collection_names or []):
+            resolved_targets.append(
+                ComparisonTarget(collection_name=col_name, search_mode="vector")
+            )
+
+        total_targets = len(unique_ids) + len(resolved_targets)
+        if total_targets < 2:
             raise ExperimentValidationError(
-                "Select at least 2 distinct experiments to compare."
+                "Select at least 2 items (collections/modes or experiments) to compare."
+            )
+        if total_targets > 4:
+            raise ExperimentValidationError(
+                "Compare at most 4 items at a time."
             )
 
         experiments = [self.get_experiment(eid) for eid in unique_ids]
+        modes_by_exp_id: dict[str, tuple[str, float]] = {
+            exp.experiment_id: ("vector", 0.7) for exp in experiments
+        }
 
-        # Embed once per distinct embedding model so compatible spaces share the query embedding
+        # Wrap read-only existing collections as lightweight ExperimentRecord views for comparison
+        from app.api.embeddings import resolve_collection_store
+
+        stores_by_exp_id: dict[str, VectorStore] = {}
+        for target in resolved_targets:
+            col_name = target.collection_name
+            col_store = resolve_collection_store(col_name, vector_store)
+            meta = col_store.get_collection(col_name)
+            try:
+                recs = col_store.get_collection_vectors(col_name)
+                strategies = sorted({r.chunking_strategy for r in recs if r.chunking_strategy})
+                if len(strategies) == 1:
+                    col_strategy = strategies[0]
+                elif len(strategies) > 1:
+                    col_strategy = f"mixed ({', '.join(strategies)})"
+                else:
+                    col_strategy = "unknown"
+            except Exception:
+                col_strategy = "existing_collection"
+
+            exp_key = f"col:{meta.vector_backend}:{meta.collection_name}:{target.search_mode}"
+            stores_by_exp_id[exp_key] = col_store
+            modes_by_exp_id[exp_key] = (target.search_mode, target.hybrid_alpha)
+            experiments.append(
+                ExperimentRecord(
+                    experiment_id=exp_key,
+                    name=meta.collection_name,
+                    description="Existing vector collection (read-only comparison)",
+                    created_at=meta.created_at,
+                    document_ids=meta.document_ids,
+                    filenames=[],
+                    chunking_strategy=col_strategy,
+                    min_tokens=0,
+                    max_tokens=0,
+                    overlap=0,
+                    chunk_count=meta.vector_count,
+                    embedding_model=meta.embedding_model,
+                    embedding_dimensions=meta.dimensions,
+                    collection_name=meta.collection_name,
+                    vector_backend=meta.vector_backend,
+                    projection_algorithm="pca",
+                    top_k=top_k or 5,
+                )
+            )
+
+        # Embed once per distinct embedding model for targets that need vectors (vector/hybrid)
         query_vectors_by_model: dict[str, list[float]] = {}
         for exp in experiments:
+            mode, _ = modes_by_exp_id.get(exp.experiment_id, ("vector", 0.7))
+            if mode == "bm25":
+                continue
             if exp.embedding_model not in query_vectors_by_model:
                 vecs = await ollama.embed_texts(exp.embedding_model, [query_text])
                 query_vectors_by_model[exp.embedding_model] = vecs[0]
@@ -237,11 +320,55 @@ class ExperimentService:
         entries: list[ExperimentComparisonEntry] = []
         for exp in experiments:
             k = top_k if top_k is not None else exp.top_k
-            hits = vector_store.query_vectors(
-                collection_name=exp.collection_name,
-                query_vector=query_vectors_by_model[exp.embedding_model],
-                top_k=k,
-            )
+            exp_store = stores_by_exp_id.get(exp.experiment_id, vector_store)
+            mode, alpha = modes_by_exp_id.get(exp.experiment_id, ("vector", 0.7))
+
+            if mode == "bm25":
+                all_recs = exp_store.get_collection_vectors(exp.collection_name)
+                raw_bm25 = compute_bm25_scores(query_text, [r.text for r in all_recs])
+                norm_bm25 = normalize_scores(raw_bm25)
+                scored = sorted(
+                    zip(all_recs, norm_bm25),
+                    key=lambda pair: pair[1],
+                    reverse=True,
+                )[:k]
+                from app.vector_store.base import VectorSearchHit
+
+                hits = [
+                    VectorSearchHit(record=rec, similarity_score=float(s))
+                    for rec, s in scored
+                ]
+            elif mode == "hybrid":
+                all_recs = exp_store.get_collection_vectors(exp.collection_name)
+                vec_hits = exp_store.query_vectors(
+                    collection_name=exp.collection_name,
+                    query_vector=query_vectors_by_model[exp.embedding_model],
+                    top_k=max(k, len(all_recs)),
+                )
+                vec_score_by_id = {h.record.chunk_id: h.similarity_score for h in vec_hits}
+                raw_bm25 = compute_bm25_scores(query_text, [r.text for r in all_recs])
+                norm_bm25 = normalize_scores(raw_bm25)
+                blended = [
+                    (
+                        rec,
+                        alpha * max(0.0, vec_score_by_id.get(rec.chunk_id, 0.0))
+                        + (1.0 - alpha) * bm25_s,
+                    )
+                    for rec, bm25_s in zip(all_recs, norm_bm25)
+                ]
+                blended.sort(key=lambda pair: pair[1], reverse=True)
+                from app.vector_store.base import VectorSearchHit
+
+                hits = [
+                    VectorSearchHit(record=rec, similarity_score=float(s))
+                    for rec, s in blended[:k]
+                ]
+            else:
+                hits = exp_store.query_vectors(
+                    collection_name=exp.collection_name,
+                    query_vector=query_vectors_by_model[exp.embedding_model],
+                    top_k=k,
+                )
             results: list[SearchResultItem] = []
             for rank_idx, hit in enumerate(hits, start=1):
                 rec = hit.record
@@ -306,6 +433,7 @@ class ExperimentService:
                 ExperimentComparisonEntry(
                     experiment=exp,
                     results=results,
+                    search_mode=mode,  # type: ignore[arg-type]
                     top_score=max(scores) if scores else None,
                     avg_score=(sum(scores) / len(scores)) if scores else None,
                     generated_answer=generated_answer,

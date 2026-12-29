@@ -138,6 +138,8 @@ Refer to `docs/DESIGN.md` as the primary technical specification.
 - Test API validation.
 - Test frontend interactions.
 - Include integration tests for Ollama and vector storage where practical.
+- Always isolate unit/integration tests from real local `storage/` files (e.g., use `tmp_path` and monkeypatch/dependency overrides for vector stores, history files, documents, and wiki/config JSON).
+- Clean up any temporary or generated test artifacts after running tests — never leave dummy test data in the app's live `storage/` directory.
 
 ## Git practices
 

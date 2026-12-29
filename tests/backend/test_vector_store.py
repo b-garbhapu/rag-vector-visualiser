@@ -77,7 +77,13 @@ def test_vector_store_prevents_mixing_incompatible_models(tmp_path: Path) -> Non
         )
 
 
-def test_generate_embeddings_api_flow_and_conflict(tmp_path: Path) -> None:
+def test_generate_embeddings_api_flow_and_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "CHROMA_DIR", str(tmp_path / "chroma"))
+    monkeypatch.setattr(settings, "QDRANT_DIR", str(tmp_path / "qdrant"))
     doc_service = DocumentService(
         documents_dir=tmp_path / "documents",
         metadata_dir=tmp_path / "metadata",

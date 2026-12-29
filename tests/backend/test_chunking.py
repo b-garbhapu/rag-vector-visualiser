@@ -12,10 +12,14 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.services.chunking_strategies import (  # noqa: E402
+    ContextualHeadersChunking,
     FixedSizeChunking,
     MarkdownAwareChunking,
+    ParentChildChunking,
     RecursiveChunking,
+    SentenceWindowChunking,
     get_chunking_strategy,
+    semantic_chunk_text,
 )
 from app.services.markdown_parser import MarkdownParser  # noqa: E402
 
@@ -94,8 +98,62 @@ def test_recursive_chunking_splits_oversized_and_merges_small() -> None:
     assert [c["chunk_index"] for c in chunks] == list(range(len(chunks)))
 
 
+def test_sentence_window_chunking_preserves_sentences_and_overlap() -> None:
+    prose = " ".join(
+        f"Sentence {i} describes how semantic retrieval works in RAG."
+        for i in range(1, 20)
+    )
+    doc = f"# Guide\n\n{prose}"
+    strategy = SentenceWindowChunking(min_tokens=20, max_tokens=60, overlap=20)
+    chunks = strategy.chunk(doc)
+
+    assert len(chunks) >= 2
+    assert all(c["chunking_strategy"] == "sentence_window" for c in chunks)
+    assert all(c["token_count"] <= 60 for c in chunks)
+    assert [c["chunk_index"] for c in chunks] == list(range(len(chunks)))
+
+
+def test_contextual_headers_chunking_prepends_breadcrumb() -> None:
+    doc = (
+        "# Book\n\nIntro paragraph.\n\n"
+        "## Chapter 1\n\nOpening details.\n\n"
+        "### Scene A\n\nImportant event happens here."
+    )
+    strategy = ContextualHeadersChunking(min_tokens=20, max_tokens=120, overlap=20)
+    chunks = strategy.chunk(doc)
+
+    assert len(chunks) == 3
+    assert chunks[0]["heading"] == "Book"
+    assert chunks[1]["heading"] == "Book > Chapter 1"
+    assert chunks[2]["heading"] == "Book > Chapter 1 > Scene A"
+    assert chunks[2]["text"].startswith("[Context: Book > Chapter 1 > Scene A]")
+    assert all(c["chunking_strategy"] == "contextual_headers" for c in chunks)
+
+
+def test_parent_child_chunking_creates_smaller_labeled_children() -> None:
+    long_section = " ".join(
+        f"Detail sentence {i} explains vector indexing and retrieval."
+        for i in range(30)
+    )
+    doc = f"# Architecture\n\n{long_section}"
+    strategy = ParentChildChunking(min_tokens=30, max_tokens=180, overlap=20)
+    chunks = strategy.chunk(doc)
+
+    assert len(chunks) >= 2
+    assert all(c["chunking_strategy"] == "parent_child" for c in chunks)
+    assert all(c["text"].startswith("[Parent: Architecture]") for c in chunks)
+    assert "child 1/" in chunks[0]["heading"]
+
+
 def test_empty_markdown_returns_no_chunks() -> None:
-    for name in ("fixed_size", "markdown_aware", "markdown_recursive"):
+    for name in (
+        "fixed_size",
+        "markdown_aware",
+        "markdown_recursive",
+        "sentence_window",
+        "contextual_headers",
+        "parent_child",
+    ):
         strategy = get_chunking_strategy(name)
         assert strategy.chunk("   \n\n  ") == []
 
@@ -103,3 +161,39 @@ def test_empty_markdown_returns_no_chunks() -> None:
 def test_unknown_strategy_raises_value_error() -> None:
     with pytest.raises(ValueError, match="Unknown chunking strategy"):
         get_chunking_strategy("invalid_strategy")
+
+
+@pytest.mark.anyio
+async def test_semantic_chunking_splits_at_topic_shifts() -> None:
+    class FakeOllama:
+        async def embed_texts(self, model: str, texts: list[str]) -> list[list[float]]:
+            # First two sentences share topic A, last two share orthogonal topic B
+            vectors = []
+            for t in texts:
+                if "pizza" in t.lower():
+                    vectors.append([1.0, 0.0, 0.0])
+                else:
+                    vectors.append([0.0, 1.0, 0.0])
+            return vectors
+
+    doc = (
+        "# Mixed Notes\n\n"
+        "I love baking homemade pizza dough with fresh basil. "
+        "Wood-fired pizza ovens give the crust great char. "
+        "Quantum computing uses qubits in superposition. "
+        "Entangled qubits enable parallel interference patterns."
+    )
+    chunks = await semantic_chunk_text(
+        markdown_content=doc,
+        ollama=FakeOllama(),
+        embedding_model="fake-embed",
+        min_tokens=10,
+        max_tokens=200,
+        overlap=0,
+    )
+
+    assert len(chunks) >= 2
+    assert all(c["chunking_strategy"] == "semantic" for c in chunks)
+    # Topic A and Topic B should land in separate chunks
+    assert "pizza" in chunks[0]["text"].lower()
+    assert any("qubits" in c["text"].lower() and "pizza" not in c["text"].lower() for c in chunks)

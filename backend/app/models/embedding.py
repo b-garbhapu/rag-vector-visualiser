@@ -2,7 +2,8 @@
 Pydantic schemas for Ollama model discovery, embedding generation, and collections.
 """
 
-from pydantic import BaseModel
+from typing import Literal
+from pydantic import BaseModel, Field
 
 
 class OllamaModelInfo(BaseModel):
@@ -13,6 +14,9 @@ class OllamaModelInfo(BaseModel):
     digest: str | None = None
     family: str | None = None
     parameter_size: str | None = None
+    capabilities: list[str] = Field(default_factory=list)
+    supports_embedding: bool = False
+    supports_completion: bool = False
 
 
 class EmbeddingModelsResponse(BaseModel):
@@ -25,12 +29,14 @@ class EmbeddingModelsResponse(BaseModel):
 
 
 class GenerateEmbeddingsRequest(BaseModel):
-    """Request schema to embed one or more ingested documents into a collection."""
+    """Request schema to embed one or more chunk sets (or documents) into a collection."""
 
     model: str
     document_ids: list[str] | None = None
+    chunk_set_ids: list[str] | None = None
     collection_name: str | None = None
     create_new_collection: bool = False
+    vector_backend: Literal["numpy", "chroma", "qdrant"] | None = None
 
 
 class CollectionMetadata(BaseModel):
@@ -42,6 +48,7 @@ class CollectionMetadata(BaseModel):
     vector_count: int
     document_ids: list[str]
     created_at: str
+    vector_backend: str = "numpy"
 
 
 class GenerateEmbeddingsResponse(BaseModel):
@@ -66,3 +73,16 @@ class DeleteCollectionDocumentResponse(BaseModel):
     document_id: str
     collection_deleted: bool
     collection: CollectionMetadata | None = None
+
+
+class RenameCollectionRequest(BaseModel):
+    """Request schema to rename an existing vector collection."""
+
+    new_name: str
+
+
+class RenameCollectionResponse(BaseModel):
+    """Response schema after renaming a vector collection."""
+
+    old_name: str
+    collection: CollectionMetadata

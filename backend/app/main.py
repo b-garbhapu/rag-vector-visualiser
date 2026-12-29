@@ -14,6 +14,7 @@ from app.api.generation import router as generation_router
 from app.api.health import router as health_router
 from app.api.search import router as search_router
 from app.api.vectors import router as vectors_router
+from app.api.wiki import router as wiki_router
 from app.config import settings
 
 logging.basicConfig(
@@ -45,6 +46,7 @@ def create_app() -> FastAPI:
     application.include_router(search_router)
     application.include_router(generation_router)
     application.include_router(experiments_router)
+    application.include_router(wiki_router)
     return application
 
 

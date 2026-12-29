@@ -1,13 +1,24 @@
 import { useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, FolderOpen, Loader2, Save, Settings } from 'lucide-react';
+import { WikiGlossarySettings } from '../components/WikiGlossarySettings';
 import { fetchConfig, updateConfig } from '../services/api';
-import type { AppConfigResponse } from '../types/api';
+import type { AppConfigResponse, VectorStoreBackend } from '../types/api';
 
 function SettingsForm({ config }: { config: AppConfigResponse }) {
   const queryClient = useQueryClient();
 
   const [ollamaUrl, setOllamaUrl] = useState(config.ollama_base_url);
+  const [vectorStoreBackend, setVectorStoreBackend] = useState<VectorStoreBackend>(
+    config.vector_store_backend,
+  );
+  const [hnswSearchEf, setHnswSearchEf] = useState(
+    config.chroma_hnsw_search_ef,
+  );
+  const [hnswConstructionEf, setHnswConstructionEf] = useState(
+    config.chroma_hnsw_construction_ef,
+  );
+  const [hnswM, setHnswM] = useState(config.chroma_hnsw_m);
   const [maxFileMb, setMaxFileMb] = useState(config.max_file_size_mb);
   const [maxDocChars, setMaxDocChars] = useState(config.max_document_chars);
   const [maxChunks, setMaxChunks] = useState(config.max_chunks_per_document);
@@ -22,6 +33,9 @@ function SettingsForm({ config }: { config: AppConfigResponse }) {
       queryClient.setQueryData(['config'], updated);
       void queryClient.invalidateQueries({ queryKey: ['ollama-status'] });
       void queryClient.invalidateQueries({ queryKey: ['embedding-models'] });
+      void queryClient.invalidateQueries({ queryKey: ['collections'] });
+      void queryClient.invalidateQueries({ queryKey: ['projection'] });
+      void queryClient.invalidateQueries({ queryKey: ['experiments'] });
       setSavedToast(true);
     },
   });
@@ -31,6 +45,10 @@ function SettingsForm({ config }: { config: AppConfigResponse }) {
     setSavedToast(false);
     saveMutation.mutate({
       ollama_base_url: ollamaUrl.trim(),
+      vector_store_backend: vectorStoreBackend,
+      chroma_hnsw_search_ef: hnswSearchEf,
+      chroma_hnsw_construction_ef: hnswConstructionEf,
+      chroma_hnsw_m: hnswM,
       max_file_size_mb: maxFileMb,
       max_document_chars: maxDocChars,
       max_chunks_per_document: maxChunks,
@@ -67,6 +85,132 @@ function SettingsForm({ config }: { config: AppConfigResponse }) {
           <p className="text-[11px] text-zinc-500">
             Endpoint used for model discovery, embeddings, and local RAG generation.
           </p>
+        </div>
+
+        <div className="space-y-1.5">
+          <label className="block text-xs text-zinc-400">
+            Vector Store Backend
+          </label>
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            {(
+              [
+                {
+                  id: 'numpy',
+                  title: 'Local NumPy',
+                  desc: 'JSON + .npy files under storage/vectors/',
+                },
+                {
+                  id: 'chroma',
+                  title: 'ChromaDB',
+                  desc: 'Embedded vector DB under storage/chroma/',
+                },
+                {
+                  id: 'qdrant',
+                  title: 'Qdrant',
+                  desc: 'Embedded local Qdrant under storage/qdrant/',
+                },
+              ] as const
+            ).map((option) => {
+              const isSelected = vectorStoreBackend === option.id;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  onClick={() => setVectorStoreBackend(option.id)}
+                  className={`rounded-md border p-3 text-left transition-colors ${
+                    isSelected
+                      ? 'border-indigo-500/70 bg-indigo-500/10'
+                      : 'border-zinc-800 bg-zinc-950/60 hover:border-zinc-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-zinc-100">
+                      {option.title}
+                    </span>
+                    <span
+                      className={`font-mono text-[10px] ${
+                        isSelected ? 'text-indigo-300' : 'text-zinc-500'
+                      }`}
+                    >
+                      {option.id}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-zinc-400">{option.desc}</p>
+                </button>
+              );
+            })}
+          </div>
+          <p className="text-[11px] text-zinc-500">
+            Each backend keeps its own separate storage folder. Switching does not delete existing collections, though documents must be embedded once per backend.
+          </p>
+
+          {vectorStoreBackend === 'chroma' && (
+            <div className="mt-3 space-y-2.5 rounded-md border border-zinc-800 bg-zinc-950/50 p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-zinc-200">
+                  ChromaDB HNSW Parameters
+                </span>
+                <span className="font-mono text-[10px] text-zinc-500">
+                  space: cosine
+                </span>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="space-y-1">
+                  <label className="block font-mono text-[11px] text-zinc-400">
+                    hnsw:search_ef
+                  </label>
+                  <input
+                    type="number"
+                    min={10}
+                    max={2000}
+                    value={hnswSearchEf}
+                    onChange={(e) => setHnswSearchEf(Number(e.target.value))}
+                    className="w-full rounded-md border border-zinc-700 bg-zinc-950/70 px-3 py-1.5 font-mono text-xs text-zinc-100"
+                  />
+                  <p className="text-[10px] text-zinc-500">
+                    Query-time candidates
+                  </p>
+                </div>
+                <div className="space-y-1">
+                  <label className="block font-mono text-[11px] text-zinc-400">
+                    hnsw:construction_ef
+                  </label>
+                  <input
+                    type="number"
+                    min={10}
+                    max={2000}
+                    value={hnswConstructionEf}
+                    onChange={(e) =>
+                      setHnswConstructionEf(Number(e.target.value))
+                    }
+                    className="w-full rounded-md border border-zinc-700 bg-zinc-950/70 px-3 py-1.5 font-mono text-xs text-zinc-100"
+                  />
+                  <p className="text-[10px] text-zinc-500">
+                    Build-time candidates
+                  </p>
+                </div>
+                <div className="space-y-1">
+                  <label className="block font-mono text-[11px] text-zinc-400">
+                    hnsw:M
+                  </label>
+                  <input
+                    type="number"
+                    min={4}
+                    max={128}
+                    value={hnswM}
+                    onChange={(e) => setHnswM(Number(e.target.value))}
+                    className="w-full rounded-md border border-zinc-700 bg-zinc-950/70 px-3 py-1.5 font-mono text-xs text-zinc-100"
+                  />
+                  <p className="text-[10px] text-zinc-500">
+                    Max links per node
+                  </p>
+                </div>
+              </div>
+              <p className="text-[11px] text-zinc-500">
+                Higher values improve recall (closer to exact NumPy search) at the cost of extra memory or latency. Applied when creating new Chroma collections.
+              </p>
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -262,10 +406,12 @@ export function SettingsPage() {
         </div>
       ) : configQuery.data ? (
         <SettingsForm
-          key={`${configQuery.data.ollama_base_url}-${configQuery.data.max_chunk_tokens}-${configQuery.data.max_file_size_mb}`}
+          key={`${configQuery.data.ollama_base_url}-${configQuery.data.vector_store_backend}-${configQuery.data.chroma_hnsw_search_ef}-${configQuery.data.chroma_hnsw_construction_ef}-${configQuery.data.chroma_hnsw_m}-${configQuery.data.max_chunk_tokens}-${configQuery.data.max_file_size_mb}`}
           config={configQuery.data}
         />
       ) : null}
+
+      <WikiGlossarySettings />
     </div>
   );
 }

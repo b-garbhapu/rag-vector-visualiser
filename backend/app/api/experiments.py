@@ -127,6 +127,8 @@ async def compare_experiments(
     try:
         entries = await exp_service.compare_experiments(
             experiment_ids=request.experiment_ids,
+            collection_names=request.collection_names,
+            targets=request.targets,
             query=request.query,
             top_k=request.top_k,
             ollama=ollama,

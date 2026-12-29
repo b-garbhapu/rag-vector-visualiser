@@ -13,6 +13,10 @@ from app.main import app  # noqa: E402
 def test_get_and_patch_config_updates_and_validates():
     original = {
         "OLLAMA_BASE_URL": settings.OLLAMA_BASE_URL,
+        "VECTOR_STORE_BACKEND": settings.VECTOR_STORE_BACKEND,
+        "CHROMA_HNSW_SEARCH_EF": settings.CHROMA_HNSW_SEARCH_EF,
+        "CHROMA_HNSW_CONSTRUCTION_EF": settings.CHROMA_HNSW_CONSTRUCTION_EF,
+        "CHROMA_HNSW_M": settings.CHROMA_HNSW_M,
         "MAX_FILE_SIZE_MB": settings.MAX_FILE_SIZE_MB,
         "MAX_DOCUMENT_CHARS": settings.MAX_DOCUMENT_CHARS,
         "MAX_CHUNKS_PER_DOCUMENT": settings.MAX_CHUNKS_PER_DOCUMENT,
@@ -27,12 +31,21 @@ def test_get_and_patch_config_updates_and_validates():
         assert initial.status_code == 200
         body = initial.json()
         assert body["vector_backend"] == "LocalNumpyVectorStore"
+        assert body["vector_store_backend"] == "numpy"
+        assert body["chroma_hnsw_search_ef"] == 100
+        assert body["chroma_hnsw_construction_ef"] == 100
+        assert body["chroma_hnsw_m"] == 16
         assert "documents" in body["storage_paths"]
+        assert "chroma" in body["storage_paths"]
 
         updated = client.patch(
             "/api/config",
             json={
                 "ollama_base_url": "http://127.0.0.1:11434/",
+                "vector_store_backend": "chroma",
+                "chroma_hnsw_search_ef": 200,
+                "chroma_hnsw_construction_ef": 150,
+                "chroma_hnsw_m": 32,
                 "max_file_size_mb": 4,
                 "min_chunk_tokens": 80,
                 "max_chunk_tokens": 600,
@@ -42,8 +55,19 @@ def test_get_and_patch_config_updates_and_validates():
         assert updated.status_code == 200
         up_body = updated.json()
         assert up_body["ollama_base_url"] == "http://127.0.0.1:11434"
+        assert up_body["vector_store_backend"] == "chroma"
+        assert up_body["vector_backend"] == "ChromaVectorStore"
+        assert up_body["chroma_hnsw_search_ef"] == 200
+        assert up_body["chroma_hnsw_construction_ef"] == 150
+        assert up_body["chroma_hnsw_m"] == 32
         assert up_body["max_file_size_mb"] == 4
         assert up_body["max_chunk_tokens"] == 600
+
+        bad_backend = client.patch(
+            "/api/config",
+            json={"vector_store_backend": "invalid_db"},
+        )
+        assert bad_backend.status_code == 422
 
         bad_url = client.patch(
             "/api/config",

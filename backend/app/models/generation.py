@@ -2,7 +2,25 @@
 Pydantic schemas for RAG answer generation and grounded source citations.
 """
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
+
+
+class GenerateHistoryHitRef(BaseModel):
+    """Optional retrieval hit reference passed when logging a RAG answer to history."""
+
+    chunk_id: str
+    rank: int
+    similarity_score: float
+
+
+class GenerateQueryPoint(BaseModel):
+    """Optional projected query coordinate passed when logging a RAG answer to history."""
+
+    x: float
+    y: float
+    z: float | None = None
 
 
 class GenerateRequest(BaseModel):
@@ -14,6 +32,14 @@ class GenerateRequest(BaseModel):
     top_k: int = Field(default=5, ge=1, le=20)
     chunk_ids: list[str] | None = None
     min_similarity: float | None = Field(default=None, ge=-1.0, le=1.0)
+    record_history: bool = False
+    history_entry_id: str | None = None
+    search_mode: Literal["vector", "bm25", "hybrid"] = "vector"
+    hybrid_alpha: float = Field(default=0.7, ge=0.0, le=1.0)
+    algorithm: Literal["pca", "umap"] = "pca"
+    dimensions: int = Field(default=2, ge=2, le=3)
+    query_point: GenerateQueryPoint | None = None
+    hits: list[GenerateHistoryHitRef] | None = None
 
 
 class CitationItem(BaseModel):

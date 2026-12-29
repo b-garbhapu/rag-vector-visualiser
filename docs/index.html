@@ -507,9 +507,11 @@
       <a href="#" class="brand">
         <img class="brand-icon" src="./logo.svg" alt="RAG Vector Visualiser logo" width="30" height="30" />
         <span>RAG Vector Visualiser</span>
+        <span class="mono" style="font-size:11px;padding:2px 7px;border-radius:999px;border:1px solid rgba(99,102,241,0.45);background:rgba(99,102,241,0.14);color:#a5b4fc;">v2.0.0</span>
       </a>
       <nav>
         <a href="#features">Features</a>
+        <a href="#release-notes">Release Notes</a>
         <a href="#screenshots">Screenshots</a>
         <a href="#quickstart">Quick Start</a>
         <a href="DESIGN.md">Design Spec</a>
@@ -522,21 +524,22 @@
       <div>
         <div class="pill">
           <span class="pill-dot"></span>
-          <span>100% Local-First · Powered by Ollama</span>
+          <span>v2.0.0 · 100% Local-First · Powered by Ollama</span>
         </div>
         <h1>Explore, debug &amp; compare RAG embeddings visually.</h1>
         <p>
-          Ingest Markdown documents, test chunking strategies, project high-dimensional Ollama embeddings into 2D &amp; 3D space, inspect semantic search matches, and compare grounded LLM answers side by side.
+          Ingest multi-format documents, create named chunk sets across 7 strategies, store vectors in NumPy, ChromaDB, or Qdrant, run Hybrid (BM25 + Vector) search with live streaming RAG answers, and replay every run from History.
         </p>
         <div class="cta-row">
           <a href="#quickstart" class="btn btn-primary">Run Locally</a>
-          <a href="#screenshots" class="btn btn-ghost">View Workspace Screens</a>
+          <a href="#release-notes" class="btn btn-ghost">What's New in v2.0.0</a>
         </div>
         <div class="stack-badges mono">
           <span class="badge">React + TypeScript</span>
           <span class="badge">Plotly.js 2D/3D</span>
-          <span class="badge">FastAPI + Pydantic</span>
-          <span class="badge">UMAP + PCA + K-Means</span>
+          <span class="badge">FastAPI + SSE</span>
+          <span class="badge">NumPy · Chroma · Qdrant</span>
+          <span class="badge">BM25 + Vector Hybrid</span>
           <span class="badge">Ollama Local AI</span>
         </div>
       </div>
@@ -567,13 +570,13 @@
       <div class="features-grid">
         <div class="feature-card">
           <span class="feature-tag mono">INGESTION</span>
-          <h3>3 Chunking Strategies</h3>
-          <p>Switch between Markdown-recursive, Markdown-aware, and fixed-size token chunking while preserving headings and source line numbers.</p>
+          <h3>Multi-Format &amp; 7 Chunking Strategies</h3>
+          <p>Upload <code>.md</code>, <code>.txt</code>, <code>.html</code>, <code>.docx</code>, and <code>.pdf</code> files once, then create multiple named Chunk Sets across 7 strategies including Ollama <code>semantic</code> topic-shift splitting.</p>
         </div>
         <div class="feature-card">
           <span class="feature-tag mono">EMBEDDINGS</span>
-          <h3>Isolated Model Collections</h3>
-          <p>Discover local Ollama models dynamically, append or isolate collections, and remove individual documents without wiping the entire store.</p>
+          <h3>3 Interchangeable Vector Stores</h3>
+          <p>Choose <code>numpy · exact</code>, <code>chroma · HNSW</code> (tunable <code>search_ef</code>, <code>construction_ef</code>, <code>M</code>), or embedded <code>qdrant local · exact</code> per collection with inline renaming.</p>
         </div>
         <div class="feature-card">
           <span class="feature-tag mono">VISUALISATION</span>
@@ -582,18 +585,42 @@
         </div>
         <div class="feature-card">
           <span class="feature-tag mono">SEARCH</span>
-          <h3>Query Projection &amp; Sync</h3>
-          <p>Project natural language queries as a cyan diamond into the cached coordinate space and highlight Top 3 (green) and Top 4+ (amber) matches.</p>
+          <h3>Hybrid Search &amp; History Replay</h3>
+          <p>Switch between Vector, BM25, and Hybrid (α slider) with voice input and real-time <code>Min sim</code> filtering. Click any History card to replay saved plots without re-searching, or hover for metrics.</p>
         </div>
         <div class="feature-card">
           <span class="feature-tag mono">GENERATION</span>
-          <h3>Grounded RAG Citations</h3>
-          <p>Synthesise answers with your local Ollama LLM using strict numbered citations ([1], [2]) linked directly to retrieved vectors and exact context.</p>
+          <h3>Streaming RAG &amp; TTFT Metrics</h3>
+          <p>Live SSE token streaming with stage checklist, Stop button, verified <code>[N]</code> citations, and saved <code>TTFT</code>, <code>tok/s</code>, total latency, and token count stats.</p>
         </div>
         <div class="feature-card">
-          <span class="feature-tag mono">EXPERIMENTS</span>
-          <h3>Side-by-Side Comparison</h3>
-          <p>Benchmark up to 4 chunking and embedding configurations on the same query with retrieval scores and independent generated answers.</p>
+          <span class="feature-tag mono">COMPARISONS</span>
+          <h3>Collections &amp; Jaccard Overlap</h3>
+          <p>Compare 2–4 collections or retrieval modes (<code>Vector | BM25 | Hybrid</code>) side by side with pairwise Jaccard Top-K overlap pills (<code>|A ∩ B| ÷ |A ∪ B|</code>).</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="release-notes">
+      <div class="section-head">
+        <h2>What's New in v2.0.0</h2>
+        <p>Major upgrade unifying the RAG pipeline, adding hybrid retrieval, streaming generation, and local observability. Full notes in <a href="../CHANGELOG.md" style="color:#a5b4fc;text-decoration:none;">CHANGELOG.md</a>.</p>
+      </div>
+      <div class="features-grid">
+        <div class="feature-card">
+          <span class="feature-tag mono" style="color:var(--emerald);">STREAMING</span>
+          <h3>Live SSE Answers &amp; Stats</h3>
+          <p>Real-time token streaming via <code>/api/generate/stream</code> with <code>Context → Model load → Streaming</code> status stages, elapsed timer, Stop button, and saved <code>TTFT</code> / <code>tok/s</code> metrics.</p>
+        </div>
+        <div class="feature-card">
+          <span class="feature-tag mono" style="color:var(--cyan);">HISTORY</span>
+          <h3>Compact Snapshot Replay</h3>
+          <p><code>storage/search_history.json</code> stores only chunk/citation refs, scores, and projected coordinates. Clicking any card replays exact plots and RAG answers with zero Ollama calls; hovering reveals the full metrics popover.</p>
+        </div>
+        <div class="feature-card">
+          <span class="feature-tag mono" style="color:var(--amber);">RETRIEVAL</span>
+          <h3>Hybrid BM25 + Vector &amp; Qdrant</h3>
+          <p>Embedded Qdrant Local store alongside NumPy and ChromaDB, plus pure-Python Okapi BM25 blended via a live <code>α</code> slider and pairwise <strong>Jaccard Overlap</strong> pills in Comparisons.</p>
         </div>
       </div>
     </section>
@@ -643,7 +670,7 @@
           </div>
           <div class="shot-caption">
             <h3>Semantic Search &amp; Grounded RAG</h3>
-            <p>Bidirectional sync between the projected query graph, Retrieval Inspector rankings, and grounded local LLM citations.</p>
+            <p>Vector, BM25, or Hybrid retrieval with the query projected into the graph, synced rankings, and grounded local LLM answers with cited sources and token stats.</p>
           </div>
         </article>
 
@@ -656,8 +683,8 @@
             </div>
           </div>
           <div class="shot-caption">
-            <h3>Experiments &amp; Comparisons</h3>
-            <p>Compare 2–4 isolated RAG pipelines side by side on the same query with cosine scores and independent LLM answers.</p>
+            <h3>Comparisons &amp; Jaccard Overlap</h3>
+            <p>Compare 2–4 real vector collections or retrieval modes (Vector / BM25 / Hybrid) side by side with pairwise Jaccard overlap pills.</p>
           </div>
         </article>
 
@@ -666,12 +693,12 @@
             <img src="screenshots/documents.png" alt="Documents and Chunk Inspector" onerror="this.parentElement.classList.add('is-fallback')" />
             <div class="shot-fallback">
               <div class="wire-bar"><span class="mono">docs/screenshots/documents.png</span><div class="wire-dots"><span></span><span></span><span></span></div></div>
-              <div class="wire-body"><div class="wire-hint">Documents · Markdown upload, token limits, and chunk hierarchy inspection</div></div>
+              <div class="wire-body"><div class="wire-hint">Documents · Multi-format upload, chunking strategies, and chunk set inspection</div></div>
             </div>
           </div>
           <div class="shot-caption">
             <h3>Documents &amp; Chunking</h3>
-            <p>Upload Markdown files, tune chunking strategy/token limits, and inspect extracted headings and line ranges.</p>
+            <p>Upload Markdown, text, HTML, Word, or PDF files, pick from 7 chunking strategies, and inspect multiple chunk sets per document with line ranges.</p>
           </div>
         </article>
 
@@ -685,7 +712,7 @@
           </div>
           <div class="shot-caption">
             <h3>Model Config &amp; Collections</h3>
-            <p>Discover Ollama models, append or isolate vector collections, and expand any collection to remove individual documents.</p>
+            <p>Discover Ollama models, embed chunk sets into NumPy, ChromaDB, or Qdrant collections, and expand any collection to remove individual documents.</p>
           </div>
         </article>
       </div>
@@ -707,11 +734,12 @@ cd ..
 uvicorn app.main:app --app-dir backend --reload --port 8000</code></pre>
         </div>
         <div class="code-card">
-          <h3>2. Frontend (React + Vite)</h3>
-          <pre><code>cd frontend
-npm install
-npm run dev
-# Opens http://localhost:5173 (proxies /api to :8000)</code></pre>
+          <h3>2. Frontend &amp; Quick Restart</h3>
+          <pre><code>cd frontend &amp;&amp; npm install &amp;&amp; npm run dev
+# Opens http://localhost:5173 (proxies /api to :8000)
+
+# Windows one-command restart:
+.\restart.ps1        # --be, --fe, --all, --stop</code></pre>
         </div>
       </div>
     </section>

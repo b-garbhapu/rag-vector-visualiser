@@ -11,7 +11,7 @@ class Settings(BaseSettings):
     
     # Application
     APP_NAME: str = "RAG Vector Visualiser"
-    APP_VERSION: str = "0.1.0"
+    APP_VERSION: str = "2.0.0"
 
     # External local services & CORS
     OLLAMA_BASE_URL: str = "http://localhost:11434"
@@ -26,13 +26,19 @@ class Settings(BaseSettings):
     DOCUMENTS_DIR: str = os.path.join(STORAGE_DIR, "documents")
     METADATA_DIR: str = os.path.join(STORAGE_DIR, "metadata")
     VECTORS_DIR: str = os.path.join(STORAGE_DIR, "vectors")
+    CHROMA_DIR: str = os.path.join(STORAGE_DIR, "chroma")
+    QDRANT_DIR: str = os.path.join(STORAGE_DIR, "qdrant")
     EXPERIMENTS_DIR: str = os.path.join(STORAGE_DIR, "experiments")
+    VECTOR_STORE_BACKEND: str = "numpy"  # "numpy", "chroma", or "qdrant"
+    CHROMA_HNSW_SEARCH_EF: int = 100
+    CHROMA_HNSW_CONSTRUCTION_EF: int = 100
+    CHROMA_HNSW_M: int = 16
     
     # File validation
     MAX_FILE_SIZE_MB: int = 2
     MAX_DOCUMENT_CHARS: int = 100_000
     MAX_CHUNKS_PER_DOCUMENT: int = 500
-    ALLOWED_EXTENSIONS: list = ["md"]
+    ALLOWED_EXTENSIONS: list = ["md", "txt", "html", "htm", "docx", "pdf"]
     
     # Chunking defaults
     MIN_CHUNK_TOKENS: int = 100
@@ -58,6 +64,14 @@ class Settings(BaseSettings):
     @property
     def vectors_dir(self) -> str:
         return self.VECTORS_DIR
+
+    @property
+    def chroma_dir(self) -> str:
+        return self.CHROMA_DIR
+
+    @property
+    def qdrant_dir(self) -> str:
+        return self.QDRANT_DIR
 
     @property
     def experiments_dir(self) -> str:

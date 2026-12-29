@@ -67,10 +67,10 @@ def test_upload_list_inspect_and_delete_markdown(client: TestClient) -> None:
     assert client.get(f"/api/documents/{doc_id}").status_code == 404
 
 
-def test_upload_rejects_non_markdown_extension(client: TestClient) -> None:
+def test_upload_rejects_unsupported_extension(client: TestClient) -> None:
     res = client.post(
         "/api/documents/upload",
-        files={"file": ("notes.txt", b"hello world", "text/plain")},
+        files={"file": ("notes.exe", b"hello world", "application/octet-stream")},
     )
     assert res.status_code == 400
     assert "Unsupported file type" in res.json()["detail"]

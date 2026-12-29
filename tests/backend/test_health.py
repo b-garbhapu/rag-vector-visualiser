@@ -25,7 +25,7 @@ def test_health_endpoint_returns_ok() -> None:
     data = response.json()
     assert data["status"] == "ok"
     assert data["app_name"] == "RAG Vector Visualiser"
-    assert data["version"] == "0.1.0"
+    assert data["version"] == "2.0.0"
 
 
 def test_ollama_status_when_reachable() -> None:

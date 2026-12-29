@@ -32,6 +32,7 @@ class DocumentMetadata(BaseModel):
     min_tokens: int
     max_tokens: int
     overlap: int
+    chunk_set_label: str | None = None
     created_at: str
 
 
@@ -54,3 +55,44 @@ class DeleteDocumentResponse(BaseModel):
 
     deleted: bool
     document_id: str
+
+
+class ChunkSetMetadata(BaseModel):
+    """Metadata for a single chunking run belonging to an uploaded document."""
+
+    chunk_set_id: str
+    document_id: str
+    filename: str
+    label: str
+    chunking_strategy: str
+    min_tokens: int
+    max_tokens: int
+    overlap: int
+    chunk_count: int
+    created_at: str
+    is_default: bool = False
+
+
+class ChunkSetListResponse(BaseModel):
+    """Response schema listing chunk sets across one or all documents."""
+
+    chunk_sets: list[ChunkSetMetadata]
+    total: int
+
+
+class ChunkSetDetailResponse(BaseModel):
+    """Response schema for inspecting a single chunk set and its chunks."""
+
+    chunk_set: ChunkSetMetadata
+    chunks: list[ChunkItem]
+
+
+class CreateChunkSetRequest(BaseModel):
+    """Request schema to generate an additional chunk set for an existing document."""
+
+    strategy: str = "markdown_recursive"
+    min_tokens: int | None = None
+    max_tokens: int | None = None
+    overlap: int | None = None
+    embedding_model: str | None = None
+    label: str | None = None

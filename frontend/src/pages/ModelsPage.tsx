@@ -1,22 +1,28 @@
 import { Fragment, useMemo, useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   Cpu,
   Database,
+  Pencil,
   Play,
   RefreshCw,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   deleteCollection,
   deleteDocumentFromCollection,
   generateEmbeddings,
+  listAllChunkSets,
   listCollections,
   listDocuments,
   listEmbeddingModels,
+  renameCollection,
 } from '../services/api';
+import { partitionOllamaModels } from '../utils/models';
 
 function formatBytes(bytes: number | null): string {
   if (!bytes) return '—';
@@ -28,10 +34,23 @@ function formatBytes(bytes: number | null): string {
 export function ModelsPage() {
   const queryClient = useQueryClient();
   const [selectedModel, setSelectedModel] = useState<string>('');
+  const [modelFilter, setModelFilter] = useState<'all' | 'embedding' | 'llm'>(
+    'all',
+  );
   const [collectionName, setCollectionName] = useState<string>('');
-  const [collectionMode, setCollectionMode] = useState<'append' | 'new'>('append');
-  const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
+  const [targetCollection, setTargetCollection] = useState<string>('');
+  const [collectionMode, setCollectionMode] = useState<'new' | 'existing'>(
+    'new',
+  );
+  const [selectedBackend, setSelectedBackend] = useState<
+    'numpy' | 'chroma' | 'qdrant'
+  >('numpy');
+  const [selectedChunkSetIds, setSelectedChunkSetIds] = useState<string[]>([]);
   const [expandedCollections, setExpandedCollections] = useState<string[]>([]);
+  const [renamingCollection, setRenamingCollection] = useState<string | null>(
+    null,
+  );
+  const [renameValue, setRenameValue] = useState<string>('');
   const [checkedDocsByCollection, setCheckedDocsByCollection] = useState<
     Record<string, string[]>
   >({});
@@ -44,6 +63,11 @@ export function ModelsPage() {
   const docsQuery = useQuery({
     queryKey: ['documents'],
     queryFn: listDocuments,
+  });
+
+  const chunkSetsQuery = useQuery({
+    queryKey: ['all-chunk-sets'],
+    queryFn: listAllChunkSets,
   });
 
   const collectionsQuery = useQuery({
@@ -62,6 +86,17 @@ export function ModelsPage() {
   const deleteColMutation = useMutation({
     mutationFn: deleteCollection,
     onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['collections'] });
+      void queryClient.invalidateQueries({ queryKey: ['projection'] });
+    },
+  });
+
+  const renameColMutation = useMutation({
+    mutationFn: (params: { oldName: string; newName: string }) =>
+      renameCollection(params.oldName, params.newName),
+    onSuccess: () => {
+      setRenamingCollection(null);
+      setRenameValue('');
       void queryClient.invalidateQueries({ queryKey: ['collections'] });
       void queryClient.invalidateQueries({ queryKey: ['projection'] });
     },
@@ -95,25 +130,69 @@ export function ModelsPage() {
     },
   });
 
-  const models = modelsQuery.data?.models ?? [];
+  const models = useMemo(
+    () => modelsQuery.data?.models ?? [],
+    [modelsQuery.data?.models],
+  );
+  const { embeddingModels, completionModels, unclassifiedModels } = useMemo(
+    () => partitionOllamaModels(models),
+    [models],
+  );
+  const filteredModels = useMemo(() => {
+    if (modelFilter === 'embedding') return embeddingModels;
+    if (modelFilter === 'llm') return completionModels;
+    return models;
+  }, [modelFilter, models, embeddingModels, completionModels]);
+  const selectableEmbeddingModels = useMemo(
+    () => [...embeddingModels, ...unclassifiedModels],
+    [embeddingModels, unclassifiedModels],
+  );
   const documents = useMemo(
     () => docsQuery.data?.documents ?? [],
     [docsQuery.data?.documents],
   );
-  const docNameById = useMemo(() => {
-    const map: Record<string, string> = {};
+  const docMetaById = useMemo(() => {
+    const map: Record<string, (typeof documents)[number]> = {};
     for (const doc of documents) {
-      map[doc.document_id] = doc.filename;
+      map[doc.document_id] = doc;
     }
     return map;
   }, [documents]);
-  const collections = collectionsQuery.data?.collections ?? [];
+  const collections = useMemo(
+    () => collectionsQuery.data?.collections ?? [],
+    [collectionsQuery.data?.collections],
+  );
 
-  const activeModel = selectedModel || models[0]?.name || '';
+  const activeModel =
+    selectedModel || selectableEmbeddingModels[0]?.name || '';
 
-  const toggleDoc = (docId: string) => {
-    setSelectedDocIds((prev) =>
-      prev.includes(docId) ? prev.filter((id) => id !== docId) : [...prev, docId],
+  const compatibleExistingCollections = useMemo(
+    () =>
+      collections.filter(
+        (c) =>
+          !c.collection_name.startsWith('exp_') &&
+          (!activeModel || c.embedding_model === activeModel),
+      ),
+    [collections, activeModel],
+  );
+  const resolvedExistingCollection = compatibleExistingCollections.some(
+    (c) => c.collection_name === targetCollection,
+  )
+    ? targetCollection
+    : (compatibleExistingCollections[0]?.collection_name ?? '');
+  const resolvedCollectionName =
+    collectionMode === 'new'
+      ? collectionName.trim()
+      : resolvedExistingCollection;
+
+  const chunkSets = useMemo(
+    () => chunkSetsQuery.data?.chunk_sets ?? [],
+    [chunkSetsQuery.data?.chunk_sets],
+  );
+
+  const toggleChunkSet = (csId: string) => {
+    setSelectedChunkSetIds((prev) =>
+      prev.includes(csId) ? prev.filter((id) => id !== csId) : [...prev, csId],
     );
   };
 
@@ -135,12 +214,20 @@ export function ModelsPage() {
 
   const handleGenerate = (e: FormEvent) => {
     e.preventDefault();
-    if (!activeModel) return;
+    if (!activeModel || !resolvedCollectionName || selectedChunkSetIds.length === 0)
+      return;
+    const existingCol = compatibleExistingCollections.find(
+      (c) => c.collection_name === resolvedExistingCollection,
+    );
     embedMutation.mutate({
       model: activeModel,
-      documentIds: selectedDocIds.length > 0 ? selectedDocIds : undefined,
-      collectionName: collectionName || undefined,
-      createNewCollection: !collectionName.trim() && collectionMode === 'new',
+      chunkSetIds: selectedChunkSetIds,
+      collectionName: resolvedCollectionName,
+      createNewCollection: false,
+      vectorBackend:
+        collectionMode === 'new'
+          ? selectedBackend
+          : existingCol?.vector_backend,
     });
   };
 
@@ -195,22 +282,84 @@ export function ModelsPage() {
               No local models found. Pull an embedding model (e.g. via <code className="text-zinc-300">ollama pull</code>) and refresh.
             </div>
           ) : (
-            <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
-              {models.map((m) => {
+            <>
+              <div className="inline-flex rounded-md border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
+                {(
+                  [
+                    { id: 'all', label: `All (${models.length})` },
+                    {
+                      id: 'embedding',
+                      label: `Embedding (${embeddingModels.length})`,
+                    },
+                    { id: 'llm', label: `LLM (${completionModels.length})` },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setModelFilter(tab.id)}
+                    className={`rounded px-2.5 py-1 transition-colors ${
+                      modelFilter === tab.id
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              {filteredModels.length === 0 ? (
+                <div className="rounded-md border border-dashed border-zinc-800 p-4 text-xs text-zinc-500">
+                  No {modelFilter === 'embedding' ? 'embedding' : 'LLM'} models detected.
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                  {filteredModels.map((m) => {
                 const isSelected = m.name === activeModel;
+                const canEmbed =
+                  m.supports_embedding || m.capabilities.length === 0;
                 return (
                   <button
                     key={m.name}
                     type="button"
-                    onClick={() => setSelectedModel(m.name)}
+                    onClick={() => {
+                      if (canEmbed) setSelectedModel(m.name);
+                    }}
+                    title={
+                      canEmbed
+                        ? 'Select for embedding generation'
+                        : 'Text generation (LLM) model — not used for embeddings'
+                    }
                     className={`w-full rounded-md border p-3 text-left transition-colors ${
                       isSelected
                         ? 'border-indigo-500/60 bg-indigo-500/10'
-                        : 'border-zinc-800 bg-zinc-950/50 hover:border-zinc-700'
+                        : canEmbed
+                          ? 'border-zinc-800 bg-zinc-950/50 hover:border-zinc-700'
+                          : 'cursor-default border-zinc-800/70 bg-zinc-950/30 opacity-80'
                     }`}
                   >
-                    <div className="font-mono text-xs font-medium text-zinc-100">
-                      {m.name}
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-mono text-xs font-medium text-zinc-100">
+                        {m.name}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {m.supports_embedding && (
+                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                            embedding
+                          </span>
+                        )}
+                        {m.supports_completion && (
+                          <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                            llm
+                          </span>
+                        )}
+                        {m.capabilities.length === 0 && (
+                          <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                            unclassified
+                          </span>
+                        )}
+                      </div>
                     </div>
                     <div className="mt-1 flex flex-wrap gap-3 font-mono text-[11px] text-zinc-400">
                       <span>{m.family ?? 'unknown family'}</span>
@@ -220,7 +369,9 @@ export function ModelsPage() {
                   </button>
                 );
               })}
-            </div>
+                </div>
+              )}
+            </>
           )}
         </div>
 
@@ -233,57 +384,76 @@ export function ModelsPage() {
               Generate Chunk Embeddings
             </h2>
 
-            <div
-              title={
-                collectionName.trim()
-                  ? 'Clear custom collection name to use auto-naming'
-                  : 'Choose whether auto-named runs append or create a new collection'
-              }
-              className={`inline-flex rounded-md border border-zinc-800 bg-zinc-950 p-0.5 text-[11px] transition-opacity ${
-                collectionName.trim() ? 'pointer-events-none opacity-45' : ''
-              }`}
-            >
-              <button
-                type="button"
-                onClick={() => setCollectionMode('append')}
-                className={`rounded px-2 py-1 transition-colors ${
-                  collectionMode === 'append'
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-zinc-400 hover:text-zinc-200'
-                }`}
-              >
-                Append to model
-              </button>
+            <div className="inline-flex rounded-md border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
               <button
                 type="button"
                 onClick={() => setCollectionMode('new')}
-                className={`rounded px-2 py-1 transition-colors ${
+                className={`rounded px-2.5 py-1 transition-colors ${
                   collectionMode === 'new'
                     ? 'bg-indigo-600 text-white'
                     : 'text-zinc-400 hover:text-zinc-200'
                 }`}
               >
-                New collection
+                Create new collection
+              </button>
+              <button
+                type="button"
+                onClick={() => setCollectionMode('existing')}
+                className={`rounded px-2.5 py-1 transition-colors ${
+                  collectionMode === 'existing'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                Add to existing
               </button>
             </div>
           </div>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
-              <label className="block text-xs font-medium text-zinc-400 mb-1.5">
-                Collection name (optional)
-              </label>
-              <input
-                type="text"
-                value={collectionName}
-                onChange={(e) => setCollectionName(e.target.value)}
-                placeholder={
-                  collectionMode === 'new'
-                    ? 'Auto-created as new collection'
-                    : 'Auto-named from model (append)'
-                }
-                className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-200 placeholder:text-zinc-600"
-              />
+              {collectionMode === 'new' ? (
+                <>
+                  <label className="block text-xs font-medium text-zinc-400 mb-1.5">
+                    Collection name <span className="text-rose-400">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={collectionName}
+                    onChange={(e) => setCollectionName(e.target.value)}
+                    placeholder="e.g. docs_recursive_v1"
+                    className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-200 placeholder:text-zinc-600 focus:border-indigo-500 focus:outline-none"
+                  />
+                </>
+              ) : (
+                <>
+                  <label className="block text-xs font-medium text-zinc-400 mb-1.5">
+                    Existing collection ({activeModel || 'select model'})
+                  </label>
+                  <select
+                    value={resolvedExistingCollection}
+                    onChange={(e) => setTargetCollection(e.target.value)}
+                    disabled={compatibleExistingCollections.length === 0}
+                    className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-200 disabled:opacity-50"
+                  >
+                    {compatibleExistingCollections.length === 0 ? (
+                      <option value="">
+                        No compatible collections for this model
+                      </option>
+                    ) : (
+                      compatibleExistingCollections.map((c) => (
+                        <option
+                          key={`${c.vector_backend}:${c.collection_name}`}
+                          value={c.collection_name}
+                        >
+                          {c.collection_name} [{c.vector_backend}] ({c.vector_count} vec)
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </>
+              )}
             </div>
 
             <div>
@@ -293,58 +463,116 @@ export function ModelsPage() {
               <select
                 value={activeModel}
                 onChange={(e) => setSelectedModel(e.target.value)}
-                disabled={models.length === 0}
-                className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-200"
+                disabled={selectableEmbeddingModels.length === 0}
+                className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-200 disabled:opacity-50"
               >
-                {models.length === 0 ? (
-                  <option value="">No Ollama models available</option>
+                {selectableEmbeddingModels.length === 0 ? (
+                  <option value="">No embedding models available</option>
                 ) : (
-                  models.map((m) => (
-                    <option key={m.name} value={m.name}>
-                      {m.name}
-                    </option>
-                  ))
+                  <>
+                    {embeddingModels.map((m) => (
+                      <option key={m.name} value={m.name}>
+                        {m.name}
+                      </option>
+                    ))}
+                    {unclassifiedModels.length > 0 && (
+                      <optgroup label="Unclassified (no capabilities reported)">
+                        {unclassifiedModels.map((m) => (
+                          <option key={m.name} value={m.name}>
+                            {m.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </>
                 )}
               </select>
             </div>
           </div>
 
+          {collectionMode === 'new' && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-zinc-800/80 bg-zinc-950/50 px-3 py-2">
+              <span className="text-xs text-zinc-400">
+                Vector store backend
+              </span>
+              <div className="inline-flex rounded border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
+                {(
+                  [
+                    { id: 'numpy', label: 'Local NumPy (exact)' },
+                    { id: 'chroma', label: 'ChromaDB (HNSW)' },
+                    { id: 'qdrant', label: 'Qdrant Local (exact)' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setSelectedBackend(opt.id)}
+                    className={`rounded px-2.5 py-1 transition-colors ${
+                      selectedBackend === opt.id
+                        ? opt.id === 'chroma'
+                          ? 'bg-amber-500/20 text-amber-200'
+                          : opt.id === 'qdrant'
+                            ? 'bg-rose-500/20 text-rose-200'
+                            : 'bg-sky-500/20 text-sky-200'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div>
             <div className="flex items-center justify-between mb-1.5">
               <label className="text-xs font-medium text-zinc-400">
-                Documents to embed ({selectedDocIds.length === 0 ? 'all ingested' : `${selectedDocIds.length} selected`})
+                Chunk sets to embed ({selectedChunkSetIds.length} selected){' '}
+                <span className="text-rose-400">*</span>
               </label>
-              {selectedDocIds.length > 0 && (
+              {selectedChunkSetIds.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => setSelectedDocIds([])}
+                  onClick={() => setSelectedChunkSetIds([])}
                   className="text-[11px] text-indigo-400 hover:underline"
                 >
-                  Clear selection (use all)
+                  Clear selection
                 </button>
               )}
             </div>
 
-            {documents.length === 0 ? (
+            {chunkSets.length === 0 ? (
               <div className="rounded-md border border-dashed border-zinc-800 p-3 text-xs text-zinc-500">
-                No documents uploaded yet. Upload Markdown files in the Documents tab first.
+                No chunk sets available yet. Upload a document in the Documents tab first.
               </div>
             ) : (
-              <div className="flex flex-wrap gap-2">
-                {documents.map((doc) => {
-                  const checked = selectedDocIds.includes(doc.document_id);
+              <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
+                {chunkSets.map((cs) => {
+                  const checked = selectedChunkSetIds.includes(cs.chunk_set_id);
                   return (
                     <button
-                      key={doc.document_id}
+                      key={cs.chunk_set_id}
                       type="button"
-                      onClick={() => toggleDoc(doc.document_id)}
-                      className={`rounded-md border px-2.5 py-1 text-xs transition-colors ${
+                      onClick={() => toggleChunkSet(cs.chunk_set_id)}
+                      className={`w-full rounded-md border px-2.5 py-2 text-left text-xs transition-colors ${
                         checked
-                          ? 'border-indigo-500 bg-indigo-500/15 text-indigo-200'
-                          : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700'
+                          ? 'border-indigo-500 bg-indigo-500/15 text-indigo-100'
+                          : 'border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700'
                       }`}
                     >
-                      {doc.filename} ({doc.chunk_count})
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="min-w-0 truncate font-medium text-zinc-100">
+                          {cs.filename}
+                        </span>
+                        <span className="shrink-0 rounded border border-zinc-700/80 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                          {cs.label}
+                        </span>
+                      </div>
+                      <div className="mt-1 font-mono text-[10px] text-zinc-400">
+                        {cs.document_id.slice(0, 10)} · {cs.chunking_strategy} ·{' '}
+                        {cs.min_tokens}–{cs.max_tokens}t · ovl {cs.overlap} ·{' '}
+                        {cs.chunk_count} chunks
+                      </div>
                     </button>
                   );
                 })}
@@ -369,7 +597,12 @@ export function ModelsPage() {
             </div>
             <button
               type="submit"
-              disabled={!activeModel || documents.length === 0 || embedMutation.isPending}
+              disabled={
+                !activeModel ||
+                !resolvedCollectionName ||
+                selectedChunkSetIds.length === 0 ||
+                embedMutation.isPending
+              }
               className="inline-flex items-center gap-2 rounded-md bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Play className="h-3.5 w-3.5" />
@@ -388,6 +621,12 @@ export function ModelsPage() {
           Each collection stores vectors from a single compatible embedding model. Mixing incompatible models is blocked automatically.
         </p>
 
+        {renameColMutation.isError && (
+          <div className="rounded border border-rose-500/40 bg-rose-950/30 px-3 py-2 text-xs text-rose-300">
+            {renameColMutation.error.message}
+          </div>
+        )}
+
         {collections.length === 0 ? (
           <div className="rounded-md border border-dashed border-zinc-800 p-6 text-center text-xs text-zinc-500">
             No vector collections yet. Generate embeddings above to create one.
@@ -398,6 +637,7 @@ export function ModelsPage() {
               <thead className="border-b border-zinc-800 text-zinc-400">
                 <tr>
                   <th className="py-2 pr-4 font-medium">Collection</th>
+                  <th className="py-2 pr-4 font-medium">Backend</th>
                   <th className="py-2 pr-4 font-medium">Embedding Model</th>
                   <th className="py-2 pr-4 font-medium">Dimensions</th>
                   <th className="py-2 pr-4 font-medium">Vectors</th>
@@ -410,26 +650,104 @@ export function ModelsPage() {
                   const isExpanded = expandedCollections.includes(
                     col.collection_name,
                   );
+                  const isExperimentCol =
+                    col.collection_name.startsWith('exp_');
+                  const isRenaming =
+                    renamingCollection === col.collection_name;
                   const checkedDocs =
                     checkedDocsByCollection[col.collection_name] ?? [];
                   return (
-                    <Fragment key={col.collection_name}>
+                    <Fragment key={`${col.vector_backend}:${col.collection_name}`}>
                       <tr className="text-zinc-200">
                         <td className="py-2.5 pr-4">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              toggleCollectionExpanded(col.collection_name)
-                            }
-                            className="inline-flex items-center gap-1.5 text-left text-indigo-300 hover:text-indigo-200"
+                          {isRenaming ? (
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                if (!renameValue.trim()) return;
+                                renameColMutation.mutate({
+                                  oldName: col.collection_name,
+                                  newName: renameValue.trim(),
+                                });
+                              }}
+                              className="flex items-center gap-1.5"
+                            >
+                              <input
+                                type="text"
+                                value={renameValue}
+                                onChange={(e) => setRenameValue(e.target.value)}
+                                autoFocus
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Escape') {
+                                    setRenamingCollection(null);
+                                    setRenameValue('');
+                                  }
+                                }}
+                                className="w-48 rounded border border-indigo-500/70 bg-zinc-950 px-2 py-0.5 font-mono text-xs text-zinc-100 focus:outline-none"
+                              />
+                              <button
+                                type="submit"
+                                title="Save name"
+                                disabled={
+                                  !renameValue.trim() ||
+                                  renameColMutation.isPending
+                                }
+                                className="rounded p-1 text-emerald-400 hover:bg-zinc-800 disabled:opacity-50"
+                              >
+                                <Check className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                title="Cancel"
+                                onClick={() => {
+                                  setRenamingCollection(null);
+                                  setRenameValue('');
+                                }}
+                                className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            </form>
+                          ) : (
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  toggleCollectionExpanded(col.collection_name)
+                                }
+                                className="inline-flex items-center gap-1.5 text-left text-indigo-300 hover:text-indigo-200"
+                              >
+                                {isExpanded ? (
+                                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                                )}
+                                <span>{col.collection_name}</span>
+                              </button>
+                              {isExperimentCol && (
+                                <span className="rounded border border-indigo-500/40 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase text-indigo-300">
+                                  Exp
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 pr-4">
+                          <span
+                            className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                              col.vector_backend === 'chroma'
+                                ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                                : col.vector_backend === 'qdrant'
+                                  ? 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                                  : 'border-sky-500/40 bg-sky-500/15 text-sky-300'
+                            }`}
                           >
-                            {isExpanded ? (
-                              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-                            ) : (
-                              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-                            )}
-                            <span>{col.collection_name}</span>
-                          </button>
+                            {col.vector_backend === 'chroma'
+                              ? 'chroma · HNSW'
+                              : col.vector_backend === 'qdrant'
+                                ? 'qdrant local · exact'
+                                : 'numpy · exact'}
+                          </span>
                         </td>
                         <td className="py-2.5 pr-4">{col.embedding_model}</td>
                         <td className="py-2.5 pr-4">{col.dimensions}</td>
@@ -447,22 +765,47 @@ export function ModelsPage() {
                           </button>
                         </td>
                         <td className="py-2.5 text-right">
-                          <button
-                            type="button"
-                            title="Delete entire collection"
-                            onClick={() =>
-                              deleteColMutation.mutate(col.collection_name)
-                            }
-                            className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+                          {isExperimentCol ? (
+                            <span
+                              title="Managed on the Experiments page"
+                              className="rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 font-sans text-[10px] text-zinc-500"
+                            >
+                              read-only
+                            </span>
+                          ) : (
+                            <div className="inline-flex items-center gap-0.5">
+                              {!isRenaming && (
+                                <button
+                                  type="button"
+                                  title="Rename collection"
+                                  onClick={() => {
+                                    renameColMutation.reset();
+                                    setRenamingCollection(col.collection_name);
+                                    setRenameValue(col.collection_name);
+                                  }}
+                                  className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-indigo-300"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                title="Delete entire collection"
+                                onClick={() =>
+                                  deleteColMutation.mutate(col.collection_name)
+                                }
+                                className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          )}
                         </td>
                       </tr>
 
                       {isExpanded && (
                         <tr className="bg-zinc-950/60 font-sans">
-                          <td colSpan={6} className="px-4 py-3">
+                          <td colSpan={7} className="px-4 py-3">
                             <div className="space-y-2.5">
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 <span className="text-[11px] font-medium text-zinc-400">
@@ -472,50 +815,60 @@ export function ModelsPage() {
                                   </code>{' '}
                                   ({col.document_ids.length})
                                 </span>
-                                <div className="flex items-center gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setCheckedDocsByCollection((prev) => ({
-                                        ...prev,
-                                        [col.collection_name]:
-                                          checkedDocs.length ===
-                                          col.document_ids.length
-                                            ? []
-                                            : [...col.document_ids],
-                                      }))
-                                    }
-                                    className="text-[11px] text-zinc-400 hover:text-zinc-200"
-                                  >
-                                    {checkedDocs.length ===
-                                    col.document_ids.length
-                                      ? 'Clear all'
-                                      : 'Select all'}
-                                  </button>
-                                  {checkedDocs.length > 0 && (
+                                {isExperimentCol ? (
+                                  <span className="text-[11px] text-zinc-500">
+                                    Managed in Experiments (read-only)
+                                  </span>
+                                ) : (
+                                  <div className="flex items-center gap-2">
                                     <button
                                       type="button"
-                                      disabled={
-                                        batchDeleteDocsMutation.isPending
-                                      }
                                       onClick={() =>
-                                        batchDeleteDocsMutation.mutate({
-                                          collectionName: col.collection_name,
-                                          documentIds: checkedDocs,
-                                        })
+                                        setCheckedDocsByCollection((prev) => ({
+                                          ...prev,
+                                          [col.collection_name]:
+                                            checkedDocs.length ===
+                                            col.document_ids.length
+                                              ? []
+                                              : [...col.document_ids],
+                                        }))
                                       }
-                                      className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-950/40 px-2 py-0.5 text-[11px] text-rose-300 hover:bg-rose-900/50 disabled:opacity-50"
+                                      className="text-[11px] text-zinc-400 hover:text-zinc-200"
                                     >
-                                      <Trash2 className="h-3 w-3" />
-                                      Remove selected ({checkedDocs.length})
+                                      {checkedDocs.length ===
+                                      col.document_ids.length
+                                        ? 'Clear all'
+                                        : 'Select all'}
                                     </button>
-                                  )}
-                                </div>
+                                    {checkedDocs.length > 0 && (
+                                      <button
+                                        type="button"
+                                        disabled={
+                                          batchDeleteDocsMutation.isPending
+                                        }
+                                        onClick={() =>
+                                          batchDeleteDocsMutation.mutate({
+                                            collectionName: col.collection_name,
+                                            documentIds: checkedDocs,
+                                          })
+                                        }
+                                        className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-950/40 px-2 py-0.5 text-[11px] text-rose-300 hover:bg-rose-900/50 disabled:opacity-50"
+                                      >
+                                        <Trash2 className="h-3 w-3" />
+                                        Remove selected ({checkedDocs.length})
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
                               </div>
 
                               <div className="grid max-h-48 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
                                 {col.document_ids.map((docId) => {
-                                  const label = docNameById[docId] ?? docId;
+                                  const meta = docMetaById[docId];
+                                  const label = meta?.filename ?? docId;
+                                  const subtitle = meta
+                                    ? `${docId.slice(0, 10)} · ${meta.chunking_strategy} · ${meta.min_tokens}–${meta.max_tokens}t · ovl ${meta.overlap} · ${meta.chunk_count} chunks`
+                                    : docId;
                                   const isChecked =
                                     checkedDocs.includes(docId);
                                   return (
@@ -523,40 +876,64 @@ export function ModelsPage() {
                                       key={docId}
                                       className="flex items-center justify-between gap-2 rounded border border-zinc-800/90 bg-zinc-900/60 px-2.5 py-1.5"
                                     >
-                                      <label
-                                        title={label}
-                                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-xs text-zinc-200"
-                                      >
-                                        <input
-                                          type="checkbox"
-                                          checked={isChecked}
-                                          onChange={() =>
-                                            toggleCollectionDocChecked(
-                                              col.collection_name,
-                                              docId,
-                                            )
-                                          }
-                                          className="accent-indigo-500"
-                                        />
-                                        <span className="truncate">{label}</span>
-                                      </label>
-                                      <button
-                                        type="button"
-                                        title={`Remove ${label}`}
-                                        disabled={
-                                          deleteColDocMutation.isPending ||
-                                          batchDeleteDocsMutation.isPending
-                                        }
-                                        onClick={() =>
-                                          deleteColDocMutation.mutate({
-                                            collectionName: col.collection_name,
-                                            documentId: docId,
-                                          })
-                                        }
-                                        className="shrink-0 rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400 disabled:opacity-40"
-                                      >
-                                        <Trash2 className="h-3 w-3" />
-                                      </button>
+                                      {isExperimentCol ? (
+                                        <div
+                                          title={`${label} (${subtitle})`}
+                                          className="min-w-0 flex-1"
+                                        >
+                                          <div className="truncate text-xs text-zinc-300">
+                                            {label}
+                                          </div>
+                                          <div className="truncate font-mono text-[10px] text-zinc-500">
+                                            {subtitle}
+                                          </div>
+                                        </div>
+                                      ) : (
+                                        <>
+                                          <label
+                                            title={`${label} (${subtitle})`}
+                                            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-xs text-zinc-200"
+                                          >
+                                            <input
+                                              type="checkbox"
+                                              checked={isChecked}
+                                              onChange={() =>
+                                                toggleCollectionDocChecked(
+                                                  col.collection_name,
+                                                  docId,
+                                                )
+                                              }
+                                              className="accent-indigo-500"
+                                            />
+                                            <div className="min-w-0">
+                                              <div className="truncate">
+                                                {label}
+                                              </div>
+                                              <div className="truncate font-mono text-[10px] text-zinc-500">
+                                                {subtitle}
+                                              </div>
+                                            </div>
+                                          </label>
+                                          <button
+                                            type="button"
+                                            title={`Remove ${label}`}
+                                            disabled={
+                                              deleteColDocMutation.isPending ||
+                                              batchDeleteDocsMutation.isPending
+                                            }
+                                            onClick={() =>
+                                              deleteColDocMutation.mutate({
+                                                collectionName:
+                                                  col.collection_name,
+                                                documentId: docId,
+                                              })
+                                            }
+                                            className="shrink-0 rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400 disabled:opacity-40"
+                                          >
+                                            <Trash2 className="h-3 w-3" />
+                                          </button>
+                                        </>
+                                      )}
                                     </div>
                                   );
                                 })}

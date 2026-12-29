@@ -295,3 +295,32 @@ class LocalNumpyVectorStore(VectorStore):
             len(kept_records),
         )
         return metadata
+
+    def rename_collection(
+        self, collection_name: str, new_name: str
+    ) -> CollectionMetadata:
+        old_safe, old_npy, old_meta = self._paths(collection_name)
+        if not old_meta.exists() or not old_npy.exists():
+            raise CollectionNotFoundError(f"Collection '{old_safe}' not found.")
+
+        new_safe, new_npy, new_meta = self._paths(new_name)
+        if new_safe == old_safe:
+            return self.get_collection(old_safe)
+        if new_meta.exists() or new_npy.exists():
+            raise ValueError(f"Collection '{new_safe}' already exists.")
+
+        payload = json.loads(old_meta.read_text(encoding="utf-8"))
+        payload["collection_name"] = new_safe
+        old_npy.rename(new_npy)
+        old_meta.rename(new_meta)
+        new_meta.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+        logger.info("Renamed vector collection '%s' -> '%s'", old_safe, new_safe)
+        return CollectionMetadata(
+            collection_name=new_safe,
+            embedding_model=payload["embedding_model"],
+            dimensions=payload["dimensions"],
+            vector_count=payload["vector_count"],
+            document_ids=payload["document_ids"],
+            created_at=payload["created_at"],
+        )

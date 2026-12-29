@@ -7,41 +7,177 @@ import {
   Loader2,
   Search,
   Sparkles,
+  Square,
+  Trash2,
   X,
 } from 'lucide-react';
 import { VectorPlot } from '../components/VectorPlot';
+import { VoiceInputButton } from '../components/VoiceInputButton';
 import { PLOT_PALETTE } from '../constants/palette';
 import {
+  clearSearchHistory,
+  deleteSearchHistoryEntry,
   fetchProjection,
+  fetchSearchHistory,
   fetchVectorChunkDetail,
-  generateRagAnswer,
   listCollections,
   listEmbeddingModels,
+  replaySearchHistoryEntry,
   searchVectors,
+  streamRagAnswer,
 } from '../services/api';
 import type {
   GenerateResponse,
   ProjectionAlgorithm,
+  SearchHistoryEntry,
+  SearchMode,
   SearchResponse,
+  StreamGenerationStats,
 } from '../types/api';
+import { partitionOllamaModels } from '../utils/models';
 
 const TOP_K_OPTIONS = [5, 10, 15, 20] as const;
 
-type InspectorTab = 'rankings' | 'answer';
+type InspectorTab = 'rankings' | 'answer' | 'history';
+
+const searchStateCache: {
+  selectedCollection: string;
+  algorithm: ProjectionAlgorithm;
+  dimensions: 2 | 3;
+  topK: number;
+  minSimilarity: number;
+  searchMode: SearchMode;
+  hybridAlpha: number;
+  showLabels: boolean;
+  queryInput: string;
+  searchResult: SearchResponse | null;
+  ragResult: GenerateResponse | null;
+  selectedLlmModel: string;
+  inspectorTab: InspectorTab;
+  selectedChunkId: string | null;
+} = {
+  selectedCollection: '',
+  algorithm: 'pca',
+  dimensions: 2,
+  topK: 10,
+  minSimilarity: 0,
+  searchMode: 'vector',
+  hybridAlpha: 0.7,
+  showLabels: false,
+  queryInput: '',
+  searchResult: null,
+  ragResult: null,
+  selectedLlmModel: '',
+  inspectorTab: 'rankings',
+  selectedChunkId: null,
+};
 
 export function SemanticSearchPage() {
-  const [selectedCollection, setSelectedCollection] = useState<string>('');
-  const [algorithm, setAlgorithm] = useState<ProjectionAlgorithm>('pca');
-  const [dimensions, setDimensions] = useState<2 | 3>(2);
-  const [topK, setTopK] = useState<number>(10);
-  const [showLabels, setShowLabels] = useState<boolean>(false);
-  const [queryInput, setQueryInput] = useState<string>('');
-  const [searchResult, setSearchResult] = useState<SearchResponse | null>(null);
-  const [ragResult, setRagResult] = useState<GenerateResponse | null>(null);
-  const [selectedLlmModel, setSelectedLlmModel] = useState<string>('');
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('rankings');
+  const [selectedCollection, setSelectedCollection] = useState<string>(
+    searchStateCache.selectedCollection,
+  );
+  const [algorithm, setAlgorithm] = useState<ProjectionAlgorithm>(
+    searchStateCache.algorithm,
+  );
+  const [dimensions, setDimensions] = useState<2 | 3>(
+    searchStateCache.dimensions,
+  );
+  const [topK, setTopK] = useState<number>(searchStateCache.topK);
+  const [minSimilarity, setMinSimilarity] = useState<number>(
+    searchStateCache.minSimilarity,
+  );
+  const [searchMode, setSearchMode] = useState<SearchMode>(
+    searchStateCache.searchMode,
+  );
+  const [hybridAlpha, setHybridAlpha] = useState<number>(
+    searchStateCache.hybridAlpha,
+  );
+  const [showLabels, setShowLabels] = useState<boolean>(
+    searchStateCache.showLabels,
+  );
+  const [queryInput, setQueryInput] = useState<string>(
+    searchStateCache.queryInput,
+  );
+  const [searchResult, setSearchResult] = useState<SearchResponse | null>(
+    searchStateCache.searchResult,
+  );
+  const [ragResult, setRagResult] = useState<GenerateResponse | null>(
+    searchStateCache.ragResult,
+  );
+  const [selectedLlmModel, setSelectedLlmModel] = useState<string>(
+    searchStateCache.selectedLlmModel,
+  );
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>(
+    searchStateCache.inspectorTab,
+  );
   const [showContextUsed, setShowContextUsed] = useState<boolean>(false);
-  const [selectedChunkId, setSelectedChunkId] = useState<string | null>(null);
+  const [selectedChunkId, setSelectedChunkId] = useState<string | null>(
+    searchStateCache.selectedChunkId,
+  );
+  const [isStreaming, setIsStreaming] = useState<boolean>(false);
+  const [streamStage, setStreamStage] = useState<
+    'idle' | 'context' | 'model' | 'generating' | 'done'
+  >('idle');
+  const [streamMessage, setStreamMessage] = useState<string>('');
+  const [streamText, setStreamText] = useState<string>('');
+  const [streamElapsedMs, setStreamElapsedMs] = useState<number>(0);
+  const [streamStats, setStreamStats] = useState<StreamGenerationStats | null>(
+    null,
+  );
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const [hoveredHistory, setHoveredHistory] = useState<{
+    entry: SearchHistoryEntry;
+    top: number;
+    left: number;
+  } | null>(null);
+  const streamAbortRef = useRef<AbortController | null>(null);
+  const streamStartRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!isStreaming) return;
+    const id = window.setInterval(() => {
+      setStreamElapsedMs(Date.now() - streamStartRef.current);
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [isStreaming]);
+
+  useEffect(() => {
+    return () => {
+      streamAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    searchStateCache.selectedCollection = selectedCollection;
+    searchStateCache.algorithm = algorithm;
+    searchStateCache.dimensions = dimensions;
+    searchStateCache.topK = topK;
+    searchStateCache.minSimilarity = minSimilarity;
+    searchStateCache.searchMode = searchMode;
+    searchStateCache.hybridAlpha = hybridAlpha;
+    searchStateCache.showLabels = showLabels;
+    searchStateCache.queryInput = queryInput;
+    searchStateCache.searchResult = searchResult;
+    searchStateCache.ragResult = ragResult;
+    searchStateCache.selectedLlmModel = selectedLlmModel;
+    searchStateCache.inspectorTab = inspectorTab;
+    searchStateCache.selectedChunkId = selectedChunkId;
+  }, [
+    selectedCollection,
+    algorithm,
+    dimensions,
+    topK,
+    minSimilarity,
+    searchMode,
+    hybridAlpha,
+    showLabels,
+    queryInput,
+    searchResult,
+    ragResult,
+    selectedLlmModel,
+    inspectorTab,
+    selectedChunkId,
+  ]);
 
   const resultCardRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
@@ -55,6 +191,11 @@ export function SemanticSearchPage() {
     queryFn: listEmbeddingModels,
   });
 
+  const historyQuery = useQuery({
+    queryKey: ['search-history'],
+    queryFn: fetchSearchHistory,
+  });
+
   const collections = collectionsQuery.data?.collections ?? [];
   const activeCollection =
     selectedCollection || collections[0]?.collection_name || '';
@@ -63,13 +204,16 @@ export function SemanticSearchPage() {
     () => modelsQuery.data?.models ?? [],
     [modelsQuery.data?.models],
   );
-  const defaultLlmModel = useMemo(() => {
-    const nonEmbed = ollamaModels.find(
-      (m) => !m.name.toLowerCase().includes('embed'),
-    );
-    return nonEmbed?.name ?? ollamaModels[0]?.name ?? '';
-  }, [ollamaModels]);
-  const activeLlmModel = selectedLlmModel || defaultLlmModel;
+  const { completionModels, unclassifiedModels } = useMemo(
+    () => partitionOllamaModels(ollamaModels),
+    [ollamaModels],
+  );
+  const selectableLlmModels = useMemo(
+    () => [...completionModels, ...unclassifiedModels],
+    [completionModels, unclassifiedModels],
+  );
+  const activeLlmModel =
+    selectedLlmModel || selectableLlmModels[0]?.name || '';
 
   const projectionQuery = useQuery({
     queryKey: ['projection', activeCollection, algorithm, dimensions],
@@ -89,26 +233,57 @@ export function SemanticSearchPage() {
       topK: number;
       algorithm: ProjectionAlgorithm;
       dimensions: 2 | 3;
+      minSimilarity: number;
+      searchMode: SearchMode;
+      hybridAlpha: number;
     }) => searchVectors(params),
     onSuccess: (data) => {
       setSearchResult(data);
       setRagResult(null);
       setShowContextUsed(false);
       setSelectedChunkId(data.results[0]?.chunk_id ?? null);
+      void historyQuery.refetch();
     },
   });
 
-  const generateMutation = useMutation({
-    mutationFn: generateRagAnswer,
+  const replayMutation = useMutation({
+    mutationFn: (entryId: string) => replaySearchHistoryEntry(entryId),
     onSuccess: (data) => {
-      setRagResult(data);
-      setInspectorTab('answer');
+      const s = data.search;
+      streamAbortRef.current?.abort();
+      setIsStreaming(false);
+      setStreamStage('idle');
+      setStreamText('');
+      setStreamStats(data.stats ?? null);
+      setStreamElapsedMs(data.stats?.total_duration_ms ?? 0);
+      setStreamError(null);
+      setSelectedCollection(s.collection_name);
+      setQueryInput(s.query);
+      setSearchMode(s.search_mode);
+      setHybridAlpha(s.hybrid_alpha);
+      setAlgorithm(s.algorithm);
+      setDimensions(s.dimensions === 3 ? 3 : 2);
+      setSearchResult(s);
+      setRagResult(data.generated_answer);
+      setShowContextUsed(false);
+      setSelectedChunkId(s.results[0]?.chunk_id ?? null);
+      setInspectorTab(data.generated_answer ? 'answer' : 'rankings');
     },
   });
+
+  const filteredResults = useMemo(
+    () =>
+      searchResult
+        ? searchResult.results.filter(
+            (r) => minSimilarity === 0 || r.similarity_score >= minSimilarity,
+          )
+        : [],
+    [searchResult, minSimilarity],
+  );
 
   const matchedIds = useMemo(
-    () => new Set(searchResult?.results.map((r) => r.chunk_id) ?? []),
-    [searchResult],
+    () => new Set(filteredResults.map((r) => r.chunk_id)),
+    [filteredResults],
   );
 
   // If the user clicks a background point that wasn't in Top K, fetch its detail
@@ -149,17 +324,89 @@ export function SemanticSearchPage() {
       topK,
       algorithm: overrideAlgorithm ?? algorithm,
       dimensions: overrideDimensions ?? dimensions,
+      // Fetch full Top-K so the Min sim slider can filter up & down in real time
+      minSimilarity: 0,
+      searchMode,
+      hybridAlpha,
     });
   };
 
+  const stopStreaming = () => {
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    setIsStreaming(false);
+    setStreamStage('idle');
+    setStreamMessage('Stopped.');
+  };
+
   const handleGenerateAnswer = () => {
-    if (!searchResult || !activeLlmModel) return;
-    generateMutation.mutate({
-      collectionName: searchResult.collection_name,
-      query: searchResult.query,
-      llmModel: activeLlmModel,
-      topK: searchResult.results.length,
-      chunkIds: searchResult.results.map((r) => r.chunk_id),
+    if (!searchResult || filteredResults.length === 0 || !activeLlmModel) return;
+    streamAbortRef.current?.abort();
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+    streamStartRef.current = Date.now();
+
+    setIsStreaming(true);
+    setStreamStage('context');
+    setStreamMessage(`Preparing ${filteredResults.length} chunk(s)...`);
+    setStreamText('');
+    setStreamElapsedMs(0);
+    setStreamStats(null);
+    setStreamError(null);
+    setRagResult(null);
+    setShowContextUsed(false);
+    setInspectorTab('answer');
+
+    void streamRagAnswer(
+      {
+        collectionName: searchResult.collection_name,
+        query: searchResult.query,
+        llmModel: activeLlmModel,
+        topK: filteredResults.length,
+        chunkIds: filteredResults.map((r) => r.chunk_id),
+        minSimilarity,
+        recordHistory: true,
+        historyEntryId: searchResult.history_entry_id ?? null,
+        searchMode: searchResult.search_mode,
+        hybridAlpha: searchResult.hybrid_alpha,
+        algorithm: searchResult.algorithm,
+        dimensions: searchResult.dimensions === 3 ? 3 : 2,
+        queryPoint: searchResult.query_point,
+        hits: searchResult.results.map((r) => ({
+          chunk_id: r.chunk_id,
+          rank: r.rank,
+          similarity_score: r.similarity_score,
+        })),
+      },
+      (event) => {
+        if (event.type === 'status') {
+          setStreamStage(event.stage);
+          setStreamMessage(event.message);
+        } else if (event.type === 'token') {
+          setStreamText((prev) => prev + event.token);
+        } else if (event.type === 'done') {
+          setStreamElapsedMs(Date.now() - streamStartRef.current);
+          setStreamStats(event.stats);
+          setStreamStage('done');
+          setStreamMessage('Verified citations & saved to History.');
+          setRagResult(event.result);
+          setIsStreaming(false);
+          streamAbortRef.current = null;
+          void historyQuery.refetch();
+        } else if (event.type === 'error') {
+          setStreamError(event.detail);
+          setIsStreaming(false);
+          setStreamStage('idle');
+          streamAbortRef.current = null;
+        }
+      },
+      controller.signal,
+    ).catch((err: unknown) => {
+      if (controller.signal.aborted) return;
+      setStreamError(err instanceof Error ? err.message : 'Streaming failed.');
+      setIsStreaming(false);
+      setStreamStage('idle');
+      streamAbortRef.current = null;
     });
   };
 
@@ -173,12 +420,12 @@ export function SemanticSearchPage() {
 
   const activeSearchMatches = useMemo(
     () =>
-      searchResult?.results.map((r) => ({
+      filteredResults.map((r) => ({
         chunk_id: r.chunk_id,
         rank: r.rank,
         similarity_score: r.similarity_score,
       })),
-    [searchResult],
+    [filteredResults],
   );
 
   const activeQueryPoint = useMemo(() => {
@@ -192,9 +439,8 @@ export function SemanticSearchPage() {
   }, [searchResult]);
 
   const selectedMatch = useMemo(
-    () =>
-      searchResult?.results.find((r) => r.chunk_id === selectedChunkId) ?? null,
-    [searchResult, selectedChunkId],
+    () => filteredResults.find((r) => r.chunk_id === selectedChunkId) ?? null,
+    [filteredResults, selectedChunkId],
   );
 
   return (
@@ -232,6 +478,60 @@ export function SemanticSearchPage() {
             )}
           </select>
 
+          <div className="inline-flex rounded-md border border-zinc-700 bg-zinc-900 p-0.5 text-xs">
+            {(
+              [
+                { id: 'vector', label: 'Vector' },
+                { id: 'bm25', label: 'BM25' },
+                { id: 'hybrid', label: 'Hybrid' },
+              ] as const
+            ).map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setSearchMode(m.id)}
+                title={
+                  m.id === 'vector'
+                    ? 'Pure semantic cosine similarity on original high-D vectors'
+                    : m.id === 'bm25'
+                      ? 'Pure BM25 keyword matching over chunk text'
+                      : 'Hybrid blend: α × vector + (1 − α) × BM25'
+                }
+                className={`rounded px-2.5 py-1 font-medium transition-colors ${
+                  searchMode === m.id
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+
+          {searchMode === 'hybrid' && (
+            <label
+              title="Balance between BM25 keyword weight (0.0) and Vector semantic weight (1.0)"
+              className="flex items-center gap-2 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300"
+            >
+              <span className="whitespace-nowrap font-mono text-[11px] text-zinc-400">
+                α
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.1}
+                value={hybridAlpha}
+                onChange={(e) => setHybridAlpha(Number(e.target.value))}
+                aria-label="Hybrid semantic weight"
+                className="w-16 accent-emerald-500"
+              />
+              <span className="w-14 text-right font-mono text-[10px] text-zinc-300">
+                {Math.round(hybridAlpha * 100)}V/{Math.round((1 - hybridAlpha) * 100)}K
+              </span>
+            </label>
+          )}
+
           <select
             value={topK}
             onChange={(e) => setTopK(Number(e.target.value))}
@@ -244,6 +544,28 @@ export function SemanticSearchPage() {
               </option>
             ))}
           </select>
+
+          <label
+            title="Filter out chunks whose cosine similarity is below this threshold (0 = off)"
+            className="flex items-center gap-2 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300"
+          >
+            <span className="whitespace-nowrap text-[11px] text-zinc-400">
+              Min sim
+            </span>
+            <input
+              type="range"
+              min={0}
+              max={0.95}
+              step={0.05}
+              value={minSimilarity}
+              onChange={(e) => setMinSimilarity(Number(e.target.value))}
+              aria-label="Minimum similarity threshold"
+              className="w-20 accent-indigo-500"
+            />
+            <span className="w-10 text-right font-mono text-[11px] text-zinc-200">
+              {minSimilarity === 0 ? 'off' : `≥${minSimilarity.toFixed(2)}`}
+            </span>
+          </label>
 
           <div className="inline-flex rounded-md border border-zinc-700 bg-zinc-900 p-0.5 text-xs">
             {(['pca', 'umap'] as const).map((alg) => (
@@ -342,6 +664,12 @@ export function SemanticSearchPage() {
           )}
         </div>
 
+        <VoiceInputButton
+          disabled={!activeCollection}
+          onTranscript={(text) => setQueryInput(text)}
+          className="h-[42px] w-[42px] rounded-lg"
+        />
+
         <button
           type="submit"
           disabled={
@@ -363,45 +691,62 @@ export function SemanticSearchPage() {
           <select
             value={activeLlmModel}
             onChange={(e) => setSelectedLlmModel(e.target.value)}
-            disabled={ollamaModels.length === 0}
+            disabled={selectableLlmModels.length === 0}
             aria-label="LLM model"
             className="max-w-48 rounded bg-transparent px-2 py-1 font-mono text-xs text-zinc-200 focus:outline-none disabled:opacity-50"
           >
-            {ollamaModels.length === 0 ? (
-              <option value="">No Ollama models</option>
+            {selectableLlmModels.length === 0 ? (
+              <option value="">No LLM models</option>
             ) : (
-              ollamaModels.map((m) => (
-                <option key={m.name} value={m.name} className="bg-zinc-900">
-                  {m.name}
-                </option>
-              ))
+              <>
+                {completionModels.map((m) => (
+                  <option key={m.name} value={m.name} className="bg-zinc-900">
+                    {m.name}
+                  </option>
+                ))}
+                {unclassifiedModels.length > 0 && (
+                  <optgroup label="Unclassified" className="bg-zinc-900">
+                    {unclassifiedModels.map((m) => (
+                      <option key={m.name} value={m.name} className="bg-zinc-900">
+                        {m.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </>
             )}
           </select>
 
-          <button
-            type="button"
-            onClick={handleGenerateAnswer}
-            disabled={
-              !searchResult ||
-              searchResult.results.length === 0 ||
-              !activeLlmModel ||
-              generateMutation.isPending
-            }
-            className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            {generateMutation.isPending ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
+          {isStreaming ? (
+            <button
+              type="button"
+              onClick={stopStreaming}
+              className="inline-flex items-center gap-1.5 rounded-md bg-rose-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-rose-500"
+            >
+              <Square className="h-3 w-3 fill-current" />
+              Stop
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleGenerateAnswer}
+              disabled={
+                !searchResult ||
+                filteredResults.length === 0 ||
+                !activeLlmModel
+              }
+              className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-45"
+            >
               <Bot className="h-3.5 w-3.5" />
-            )}
-            Generate Answer
-          </button>
+              Generate Answer
+            </button>
+          )}
         </div>
       </form>
 
-      {(searchMutation.isError || generateMutation.isError) && (
+      {(searchMutation.isError || streamError) && (
         <div className="rounded-md border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-300">
-          {searchMutation.error?.message || generateMutation.error?.message}
+          {searchMutation.error?.message || streamError}
         </div>
       )}
 
@@ -457,7 +802,7 @@ export function SemanticSearchPage() {
                       : 'text-zinc-400 hover:text-zinc-200'
                   }`}
                 >
-                  Rankings{searchResult ? ` (${searchResult.results.length})` : ''}
+                  Rankings{searchResult ? ` (${filteredResults.length})` : ''}
                 </button>
                 <button
                   type="button"
@@ -472,6 +817,17 @@ export function SemanticSearchPage() {
                   {ragResult && (
                     <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                   )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInspectorTab('history')}
+                  className={`whitespace-nowrap rounded px-2.5 py-1 font-medium transition-colors ${
+                    inspectorTab === 'history'
+                      ? 'bg-zinc-800 text-zinc-100'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  History{historyQuery.data ? ` (${historyQuery.data.total})` : ''}
                 </button>
               </div>
 
@@ -493,7 +849,99 @@ export function SemanticSearchPage() {
               )}
             </div>
 
-            {inspectorTab === 'rankings' ? (
+            {inspectorTab === 'history' ? (
+              <div className="flex min-h-0 flex-1 flex-col">
+                <div className="flex items-center justify-between border-b border-zinc-800/70 px-3 py-2 text-[11px]">
+                  <span className="text-zinc-400">
+                    Recent queries (click to restore)
+                  </span>
+                  {(historyQuery.data?.total ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void clearSearchHistory().then(() =>
+                          historyQuery.refetch(),
+                        );
+                      }}
+                      className="text-rose-400 hover:underline"
+                    >
+                      Clear all
+                    </button>
+                  )}
+                </div>
+                <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
+                  {(historyQuery.data?.entries ?? []).length === 0 ? (
+                    <div className="rounded border border-dashed border-zinc-800 p-4 text-center text-xs text-zinc-500">
+                      No search history yet. Run a query to log it here.
+                    </div>
+                  ) : (
+                    (historyQuery.data?.entries ?? []).map((entry) => (
+                      <div
+                        key={entry.entry_id}
+                        onMouseEnter={(e) => {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const popWidth = 264;
+                          const left = Math.max(12, rect.left - popWidth - 10);
+                          const top = Math.min(
+                            Math.max(12, rect.top),
+                            window.innerHeight - 230,
+                          );
+                          setHoveredHistory({ entry, top, left });
+                        }}
+                        onMouseLeave={() => setHoveredHistory(null)}
+                        className="rounded-md border border-zinc-800 bg-zinc-950/60 p-2.5 text-xs transition-colors hover:border-zinc-700"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setHoveredHistory(null);
+                              setTopK(entry.top_k);
+                              setMinSimilarity(entry.min_similarity ?? 0);
+                              replayMutation.mutate(entry.entry_id);
+                            }}
+                            className="min-w-0 flex-1 text-left"
+                          >
+                            <div className="truncate font-medium text-zinc-100">
+                              {entry.query}
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-zinc-400">
+                              <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 uppercase text-indigo-300">
+                                {entry.search_mode}
+                              </span>
+                              {entry.generated_answer && (
+                                <span className="rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 uppercase text-emerald-300">
+                                  RAG
+                                </span>
+                              )}
+                              <span>{entry.collection_name}</span>
+                              <span>
+                                {entry.result_count} hits
+                                {entry.top_score !== null
+                                  ? ` · top ${entry.top_score.toFixed(3)}`
+                                  : ''}
+                              </span>
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            title="Delete entry"
+                            onClick={() => {
+                              void deleteSearchHistoryEntry(entry.entry_id).then(
+                                () => historyQuery.refetch(),
+                              );
+                            }}
+                            className="shrink-0 rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            ) : inspectorTab === 'rankings' ? (
               !searchResult ? (
                 <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-xs text-zinc-500">
                   <p className="text-zinc-400">Run a query to inspect nearest chunks.</p>
@@ -501,14 +949,25 @@ export function SemanticSearchPage() {
                     The query will be projected into the existing space and its Top K matches will highlight.
                   </p>
                 </div>
-              ) : searchResult.results.length === 0 ? (
-                <div className="flex flex-1 items-center justify-center p-6 text-xs text-zinc-500">
-                  No matching vectors found.
+              ) : filteredResults.length === 0 ? (
+                <div className="flex flex-1 flex-col items-center justify-center gap-1.5 p-6 text-center text-xs text-zinc-400">
+                  <p className="font-medium text-zinc-300">
+                    No relevant chunks found.
+                  </p>
+                  {minSimilarity > 0 ? (
+                    <p className="max-w-xs text-[11px] text-zinc-500">
+                      No vectors met the minimum similarity threshold (≥{minSimilarity.toFixed(2)}). Try lowering the <strong className="text-zinc-300">Min sim</strong> slider or rephrasing your question.
+                    </p>
+                  ) : (
+                    <p className="text-[11px] text-zinc-500">
+                      No matching vectors found.
+                    </p>
+                  )}
                 </div>
               ) : (
                 <div className="flex min-h-0 flex-1 flex-col">
                   <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
-                    {searchResult.results.map((item) => {
+                    {filteredResults.map((item) => {
                       const isSelected = item.chunk_id === selectedChunkId;
                       const isTop3 = item.rank <= 3;
                       return (
@@ -584,10 +1043,66 @@ export function SemanticSearchPage() {
                   )}
                 </div>
               )
-            ) : generateMutation.isPending ? (
-              <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-xs text-zinc-400">
-                <Loader2 className="h-5 w-5 animate-spin text-emerald-400" />
-                <p>Generating grounded answer with {activeLlmModel}...</p>
+            ) : isStreaming ? (
+              <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4 text-xs">
+                <div className="space-y-1.5 rounded-md border border-zinc-800 bg-zinc-950/80 p-3 font-mono text-[10px]">
+                  <div className="flex items-center justify-between text-zinc-300">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Loader2 className="h-3 w-3 animate-spin text-emerald-400" />
+                      {streamMessage || `Generating with ${activeLlmModel}...`}
+                    </span>
+                    <span className="text-zinc-500">
+                      {(streamElapsedMs / 1000).toFixed(1)}s
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 pt-1 text-[10px]">
+                    <span
+                      className={
+                        streamStage === 'context'
+                          ? 'text-emerald-300'
+                          : 'text-emerald-500'
+                      }
+                    >
+                      {streamStage === 'context' ? '●' : '✓'} Context
+                    </span>
+                    <span
+                      className={
+                        streamStage === 'model'
+                          ? 'text-amber-300'
+                          : streamStage === 'generating'
+                            ? 'text-emerald-500'
+                            : 'text-zinc-600'
+                      }
+                    >
+                      {streamStage === 'model'
+                        ? '●'
+                        : streamStage === 'generating'
+                          ? '✓'
+                          : '○'}{' '}
+                      Model load / prompt
+                    </span>
+                    <span
+                      className={
+                        streamStage === 'generating'
+                          ? 'text-emerald-300'
+                          : 'text-zinc-600'
+                      }
+                    >
+                      {streamStage === 'generating' ? '●' : '○'} Streaming tokens
+                    </span>
+                  </div>
+                </div>
+
+                {streamText ? (
+                  <div className="whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-950/75 p-3.5 text-xs leading-relaxed text-zinc-100">
+                    {streamText}
+                    <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-emerald-400 align-middle" />
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-dashed border-zinc-800 p-4 text-center text-[11px] text-zinc-500">
+                    Waiting for first token from {activeLlmModel}...
+                  </div>
+                )}
               </div>
             ) : !ragResult ? (
               <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-xs text-zinc-500">
@@ -600,12 +1115,43 @@ export function SemanticSearchPage() {
             ) : (
               <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 text-xs">
                 <div className="space-y-2">
-                  <div className="flex items-center justify-between font-mono text-[10px] text-zinc-400">
+                  <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-zinc-400">
                     <span>Model: {ragResult.llm_model}</span>
                     <span>
                       Cited: {ragResult.cited_indices.length} / {ragResult.citations.length} chunks
                     </span>
                   </div>
+                  {streamStats && (
+                    <div className="flex flex-wrap items-center gap-2 rounded border border-zinc-800/80 bg-zinc-950/70 px-2.5 py-1 font-mono text-[10px] text-zinc-400">
+                      {streamStats.ttft_ms != null && (
+                        <span className="text-amber-300">
+                          TTFT{' '}
+                          {streamStats.ttft_ms >= 1000
+                            ? `${(streamStats.ttft_ms / 1000).toFixed(1)}s`
+                            : `${streamStats.ttft_ms}ms`}
+                        </span>
+                      )}
+                      {streamStats.eval_count != null && (
+                        <span>· {streamStats.eval_count} tokens</span>
+                      )}
+                      {streamStats.tokens_per_second != null && (
+                        <span className="text-emerald-300">
+                          · {streamStats.tokens_per_second.toFixed(1)} tok/s
+                        </span>
+                      )}
+                      {(streamStats.total_duration_ms != null ||
+                        streamElapsedMs > 0) && (
+                        <span>
+                          ·{' '}
+                          {(
+                            (streamStats.total_duration_ms ?? streamElapsedMs) /
+                            1000
+                          ).toFixed(1)}
+                          s total
+                        </span>
+                      )}
+                    </div>
+                  )}
                   <div className="whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-950/75 p-3.5 text-xs leading-relaxed text-zinc-100">
                     {ragResult.answer}
                   </div>
@@ -688,6 +1234,88 @@ export function SemanticSearchPage() {
           </aside>
         </div>
       )}
+
+      {hoveredHistory && (() => {
+        const e = hoveredHistory.entry;
+        const m = e.generated_answer?.metrics;
+        const fmtMs = (ms: number | null | undefined) =>
+          ms == null ? '—' : ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
+        return (
+          <div
+            style={{ top: hoveredHistory.top, left: hoveredHistory.left }}
+            className="pointer-events-none fixed z-50 w-[264px] space-y-2 rounded-lg border border-zinc-700 bg-zinc-950/95 p-3 text-[11px] shadow-2xl backdrop-blur"
+          >
+            <div className="space-y-1 border-b border-zinc-800 pb-2">
+              <div className="font-mono text-[10px] uppercase tracking-wider text-indigo-300">
+                Retrieval Metrics
+              </div>
+              <div className="grid grid-cols-2 gap-x-2 gap-y-1 font-mono text-[10px]">
+                <span className="text-zinc-500">Mode</span>
+                <span className="text-right text-zinc-200 uppercase">
+                  {e.search_mode}
+                  {e.search_mode === 'hybrid' ? ` (α=${e.hybrid_alpha.toFixed(1)})` : ''}
+                </span>
+                <span className="text-zinc-500">Top / Avg</span>
+                <span className="text-right text-zinc-200">
+                  {e.top_score != null ? e.top_score.toFixed(3) : '—'} /{' '}
+                  {e.avg_score != null ? e.avg_score.toFixed(3) : '—'}
+                </span>
+                <span className="text-zinc-500">Top-K / Min</span>
+                <span className="text-right text-zinc-200">
+                  {e.top_k} / {e.min_similarity != null ? `≥${e.min_similarity.toFixed(2)}` : 'off'}
+                </span>
+                <span className="text-zinc-500">Projection</span>
+                <span className="text-right text-zinc-200 uppercase">
+                  {e.algorithm} · {e.dimensions}D
+                </span>
+              </div>
+            </div>
+
+            {e.generated_answer ? (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between font-mono text-[10px]">
+                  <span className="uppercase tracking-wider text-emerald-300">
+                    RAG Metrics
+                  </span>
+                  <span className="truncate pl-2 text-zinc-400">
+                    {e.generated_answer.llm_model}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-x-2 gap-y-1 font-mono text-[10px]">
+                  <span className="text-zinc-500">TTFT</span>
+                  <span className="text-right text-amber-300">
+                    {fmtMs(m?.ttft_ms)}
+                  </span>
+                  <span className="text-zinc-500">Total time</span>
+                  <span className="text-right text-zinc-200">
+                    {fmtMs(m?.total_duration_ms)}
+                  </span>
+                  <span className="text-zinc-500">Speed</span>
+                  <span className="text-right text-emerald-300">
+                    {m?.tokens_per_second != null
+                      ? `${m.tokens_per_second.toFixed(1)} tok/s`
+                      : '—'}
+                  </span>
+                  <span className="text-zinc-500">Tokens</span>
+                  <span className="text-right text-zinc-200">
+                    {m?.eval_count != null ? `${m.eval_count} out` : '—'}
+                    {m?.prompt_eval_count != null ? ` · ${m.prompt_eval_count} in` : ''}
+                  </span>
+                  <span className="text-zinc-500">Citations</span>
+                  <span className="text-right text-zinc-200">
+                    {e.generated_answer.cited_indices.length} /{' '}
+                    {e.generated_answer.citations.length} cited
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <div className="font-mono text-[10px] text-zinc-500">
+                No RAG answer generated for this run.
+              </div>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 }

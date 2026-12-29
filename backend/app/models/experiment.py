@@ -10,7 +10,15 @@ from app.models.search import SearchResultItem
 from app.models.vector import ProjectionAlgorithm
 
 
-ChunkingStrategyName = Literal["markdown_recursive", "markdown_aware", "fixed_size"]
+ChunkingStrategyName = Literal[
+    "markdown_recursive",
+    "markdown_aware",
+    "fixed_size",
+    "sentence_window",
+    "contextual_headers",
+    "parent_child",
+    "semantic",
+]
 
 
 class ExperimentCreateRequest(BaseModel):
@@ -45,6 +53,7 @@ class ExperimentRecord(BaseModel):
     embedding_model: str
     embedding_dimensions: int
     collection_name: str
+    vector_backend: str = "numpy"
     projection_algorithm: ProjectionAlgorithm
     top_k: int
 
@@ -63,20 +72,31 @@ class DeleteExperimentResponse(BaseModel):
     experiment_id: str
 
 
-class ExperimentCompareRequest(BaseModel):
-    """Request schema to compare 2–4 experiments against the same query."""
+class ComparisonTarget(BaseModel):
+    """A single (collection, search_mode) comparison slot."""
 
-    experiment_ids: list[str] = Field(min_length=2, max_length=4)
+    collection_name: str
+    search_mode: Literal["vector", "bm25", "hybrid"] = "vector"
+    hybrid_alpha: float = Field(default=0.7, ge=0.0, le=1.0)
+
+
+class ExperimentCompareRequest(BaseModel):
+    """Request schema to compare 2–4 experiments and/or (collection, mode) targets against the same query."""
+
+    experiment_ids: list[str] = Field(default_factory=list, max_length=4)
+    collection_names: list[str] = Field(default_factory=list, max_length=4)
+    targets: list[ComparisonTarget] = Field(default_factory=list, max_length=4)
     query: str = Field(min_length=1)
     top_k: int | None = Field(default=None, ge=1, le=25)
     llm_model: str | None = None
 
 
 class ExperimentComparisonEntry(BaseModel):
-    """Retrieval results and summary metrics for a single experiment in a comparison."""
+    """Retrieval results and summary metrics for a single experiment or collection target."""
 
     experiment: ExperimentRecord
     results: list[SearchResultItem]
+    search_mode: Literal["vector", "bm25", "hybrid"] = "vector"
     top_score: float | None = None
     avg_score: float | None = None
     generated_answer: GenerateResponse | None = None

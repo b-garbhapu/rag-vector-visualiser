@@ -3,6 +3,7 @@ Application configuration inspection and runtime update endpoints.
 """
 
 from pathlib import Path
+from typing import Literal
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field
 
@@ -18,6 +19,10 @@ class AppConfigResponse(BaseModel):
     app_version: str
     ollama_base_url: str
     vector_backend: str
+    vector_store_backend: Literal["numpy", "chroma", "qdrant"]
+    chroma_hnsw_search_ef: int
+    chroma_hnsw_construction_ef: int
+    chroma_hnsw_m: int
     max_file_size_mb: int
     max_document_chars: int
     max_chunks_per_document: int
@@ -32,6 +37,10 @@ class AppConfigUpdateRequest(BaseModel):
     """Mutable runtime settings that can be adjusted from the Settings UI."""
 
     ollama_base_url: str | None = None
+    vector_store_backend: Literal["numpy", "chroma", "qdrant"] | None = None
+    chroma_hnsw_search_ef: int | None = Field(default=None, ge=10, le=2000)
+    chroma_hnsw_construction_ef: int | None = Field(default=None, ge=10, le=2000)
+    chroma_hnsw_m: int | None = Field(default=None, ge=4, le=128)
     max_file_size_mb: int | None = Field(default=None, ge=1, le=50)
     max_document_chars: int | None = Field(default=None, ge=1000, le=1_000_000)
     max_chunks_per_document: int | None = Field(default=None, ge=10, le=5000)
@@ -40,12 +49,29 @@ class AppConfigUpdateRequest(BaseModel):
     chunk_overlap: int | None = Field(default=None, ge=0, le=1000)
 
 
+def _vector_backend_label() -> str:
+    b = settings.VECTOR_STORE_BACKEND.strip().lower()
+    if b == "chroma":
+        return "ChromaVectorStore"
+    if b == "qdrant":
+        return "QdrantVectorStore"
+    return "LocalNumpyVectorStore"
+
+
 def _snapshot() -> AppConfigResponse:
+    raw_backend = settings.VECTOR_STORE_BACKEND.strip().lower()
+    active_backend: Literal["numpy", "chroma", "qdrant"] = (
+        raw_backend if raw_backend in ("chroma", "qdrant") else "numpy"
+    )
     return AppConfigResponse(
         app_name=settings.APP_NAME,
         app_version=settings.APP_VERSION,
         ollama_base_url=settings.OLLAMA_BASE_URL,
-        vector_backend="LocalNumpyVectorStore",
+        vector_backend=_vector_backend_label(),
+        vector_store_backend=active_backend,
+        chroma_hnsw_search_ef=settings.CHROMA_HNSW_SEARCH_EF,
+        chroma_hnsw_construction_ef=settings.CHROMA_HNSW_CONSTRUCTION_EF,
+        chroma_hnsw_m=settings.CHROMA_HNSW_M,
         max_file_size_mb=settings.MAX_FILE_SIZE_MB,
         max_document_chars=settings.MAX_DOCUMENT_CHARS,
         max_chunks_per_document=settings.MAX_CHUNKS_PER_DOCUMENT,
@@ -57,6 +83,8 @@ def _snapshot() -> AppConfigResponse:
             "documents": str(Path(settings.documents_dir).resolve()),
             "metadata": str(Path(settings.metadata_dir).resolve()),
             "vectors": str(Path(settings.vectors_dir).resolve()),
+            "chroma": str(Path(settings.chroma_dir).resolve()),
+            "qdrant": str(Path(settings.qdrant_dir).resolve()),
             "experiments": str(Path(settings.experiments_dir).resolve()),
         },
     )
@@ -107,6 +135,14 @@ async def update_config(request: AppConfigUpdateRequest) -> AppConfigResponse:
             )
         settings.OLLAMA_BASE_URL = cleaned_url
 
+    if request.vector_store_backend is not None:
+        settings.VECTOR_STORE_BACKEND = request.vector_store_backend
+    if request.chroma_hnsw_search_ef is not None:
+        settings.CHROMA_HNSW_SEARCH_EF = request.chroma_hnsw_search_ef
+    if request.chroma_hnsw_construction_ef is not None:
+        settings.CHROMA_HNSW_CONSTRUCTION_EF = request.chroma_hnsw_construction_ef
+    if request.chroma_hnsw_m is not None:
+        settings.CHROMA_HNSW_M = request.chroma_hnsw_m
     if request.max_file_size_mb is not None:
         settings.MAX_FILE_SIZE_MB = request.max_file_size_mb
     if request.max_document_chars is not None:

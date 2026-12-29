@@ -1,4 +1,5 @@
 import { RefreshCw } from 'lucide-react';
+import { ArchitectureDiagram } from '../components/ArchitectureDiagram';
 import type { HealthResponse, OllamaStatusResponse } from '../types/api';
 
 interface OverviewPageProps {
@@ -87,11 +88,56 @@ export function OverviewPage({
           value={backendStatus}
           hint={healthError ? healthError.message : 'FastAPI on localhost:8000'}
         />
-        <StatCard
-          label="Ollama"
-          value={ollamaStatus}
-          hint={ollama?.base_url ?? 'http://localhost:11434'}
-        />
+        <div
+          tabIndex={0}
+          className="group relative rounded-lg border border-zinc-800 bg-zinc-900/50 p-4 outline-none transition-colors hover:border-indigo-500/50 focus-visible:border-indigo-500/60"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-medium uppercase tracking-wider text-zinc-500">
+              Ollama
+            </div>
+            <span className="text-[10px] text-zinc-500 transition-colors group-hover:text-indigo-400">
+              hover for models
+            </span>
+          </div>
+          <div className="mt-2 font-mono text-2xl font-semibold text-zinc-100">
+            {ollamaStatus}
+          </div>
+          <div className="mt-1 text-xs text-zinc-400">
+            {ollama?.base_url ?? 'http://localhost:11434'}
+          </div>
+
+          <div className="pointer-events-none invisible absolute left-0 right-0 top-full z-30 mt-2 origin-top scale-95 rounded-lg border border-zinc-700 bg-zinc-950/95 p-3.5 opacity-0 shadow-2xl shadow-black/60 backdrop-blur transition-all duration-150 group-hover:pointer-events-auto group-hover:visible group-hover:scale-100 group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:visible group-focus-within:scale-100 group-focus-within:opacity-100 sm:right-auto sm:w-80">
+            <div className="text-xs font-medium text-zinc-200">
+              Discovered Ollama Models
+            </div>
+            <p className="mt-0.5 text-[11px] text-zinc-400">
+              Discovered dynamically from your local Ollama instance.
+            </p>
+            {ollamaLoading ? (
+              <div className="mt-2.5 text-xs text-zinc-500">
+                Querying Ollama...
+              </div>
+            ) : ollama?.connected && ollama.models.length > 0 ? (
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                {ollama.models.map((modelName) => (
+                  <span
+                    key={modelName}
+                    className="rounded border border-zinc-700/80 bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-200"
+                  >
+                    {modelName}
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <div className="mt-2.5 rounded border border-zinc-800 bg-zinc-900/70 p-2 text-[11px] text-zinc-400">
+                {ollama?.connected
+                  ? 'Ollama is running, but no models are pulled yet.'
+                  : `Could not reach Ollama (${ollama?.error ?? 'not running'}).`}
+              </div>
+            )}
+          </div>
+        </div>
         <StatCard
           label="Indexed Documents"
           value={`${documentCount} (${totalChunkCount} chunks)`}
@@ -104,35 +150,13 @@ export function OverviewPage({
         />
       </div>
 
-      <div className="rounded-lg border border-zinc-800 bg-zinc-900/40 p-5">
-        <h2 className="text-sm font-medium text-zinc-200">
-          Discovered Ollama Models
-        </h2>
-        <p className="mt-1 text-xs text-zinc-400">
-          Models are discovered dynamically from your local Ollama instance.
-        </p>
-
-        {ollamaLoading ? (
-          <div className="mt-4 text-xs text-zinc-500">Querying Ollama...</div>
-        ) : ollama?.connected && ollama.models.length > 0 ? (
-          <div className="mt-4 flex flex-wrap gap-2">
-            {ollama.models.map((modelName) => (
-              <span
-                key={modelName}
-                className="rounded-md border border-zinc-700/80 bg-zinc-800/70 px-2.5 py-1 font-mono text-xs text-zinc-200"
-              >
-                {modelName}
-              </span>
-            ))}
-          </div>
-        ) : (
-          <div className="mt-4 rounded-md border border-zinc-800 bg-zinc-950/60 p-3 text-xs text-zinc-400">
-            {ollama?.connected
-              ? 'Ollama is running, but no models are pulled yet.'
-              : `Could not reach Ollama (${ollama?.error ?? 'not running'}). Start Ollama locally and click Refresh status.`}
-          </div>
-        )}
-      </div>
+      <ArchitectureDiagram
+        documentCount={documentCount}
+        totalChunkCount={totalChunkCount}
+        totalVectorCount={totalVectorCount}
+        collectionCount={collectionCount}
+        modelCount={ollama?.connected ? ollama.model_count : undefined}
+      />
     </div>
   );
 }

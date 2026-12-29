@@ -2,6 +2,9 @@
 Async client for local Ollama model discovery and embedding generation.
 """
 
+import asyncio
+from collections.abc import AsyncIterator
+import json
 import logging
 import httpx
 
@@ -26,22 +29,61 @@ class OllamaService:
         self.base_url = (base_url or settings.OLLAMA_BASE_URL).rstrip("/")
         self.timeout = timeout
 
+    async def _fetch_model_capabilities(
+        self,
+        client: httpx.AsyncClient,
+        model_name: str,
+    ) -> list[str]:
+        """Query Ollama /api/show to discover a model's declared capabilities."""
+        url = f"{self.base_url}/api/show"
+        try:
+            response = await client.post(url, json={"model": model_name})
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning(
+                "Could not fetch capabilities for Ollama model '%s' from %s: %s",
+                model_name,
+                url,
+                exc,
+            )
+            return []
+
+        raw_capabilities = payload.get("capabilities")
+        if not isinstance(raw_capabilities, list):
+            return []
+        return [
+            str(cap).strip().lower()
+            for cap in raw_capabilities
+            if isinstance(cap, str) and cap.strip()
+        ]
+
     async def list_models(self) -> list[OllamaModelInfo]:
-        """Discover all locally available Ollama models via /api/tags."""
-        url = f"{self.base_url}/api/tags"
+        """Discover all locally available Ollama models via /api/tags and /api/show."""
+        tags_url = f"{self.base_url}/api/tags"
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
-                response = await client.get(url)
+                response = await client.get(tags_url)
                 response.raise_for_status()
                 payload = response.json()
+
+                raw_models = [
+                    item
+                    for item in payload.get("models", [])
+                    if isinstance(item, dict) and "name" in item
+                ]
+                capabilities_list = await asyncio.gather(
+                    *(
+                        self._fetch_model_capabilities(client, item["name"])
+                        for item in raw_models
+                    )
+                )
         except httpx.HTTPError as exc:
-            logger.warning("Failed to list Ollama models from %s: %s", url, exc)
+            logger.warning("Failed to list Ollama models from %s: %s", tags_url, exc)
             raise OllamaConnectionError(f"Could not connect to Ollama at {self.base_url}: {exc}") from exc
 
         models: list[OllamaModelInfo] = []
-        for item in payload.get("models", []):
-            if not isinstance(item, dict) or "name" not in item:
-                continue
+        for item, capabilities in zip(raw_models, capabilities_list):
             details = item.get("details") or {}
             models.append(
                 OllamaModelInfo(
@@ -50,6 +92,9 @@ class OllamaService:
                     digest=item.get("digest"),
                     family=details.get("family"),
                     parameter_size=details.get("parameter_size"),
+                    capabilities=capabilities,
+                    supports_embedding="embedding" in capabilities,
+                    supports_completion="completion" in capabilities,
                 )
             )
         return models
@@ -136,6 +181,84 @@ class OllamaService:
                 f"Unexpected generate response format from '{model}'."
             )
         return answer.strip()
+
+    async def stream_generate_answer(
+        self,
+        model: str,
+        prompt: str,
+        system: str | None = None,
+        timeout: float = 120.0,
+    ) -> AsyncIterator[dict[str, object]]:
+        """Stream generated tokens from Ollama /api/generate as structured event dicts."""
+        url = f"{self.base_url}/api/generate"
+        body: dict[str, object] = {
+            "model": model,
+            "prompt": prompt,
+            "stream": True,
+        }
+        if system:
+            body["system"] = system
+
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                async with client.stream("POST", url, json=body) as response:
+                    if response.status_code >= 400:
+                        raw = await response.aread()
+                        detail = raw.decode("utf-8", errors="replace") or f"HTTP {response.status_code}"
+                        try:
+                            err_json = json.loads(detail)
+                            if isinstance(err_json, dict) and "error" in err_json:
+                                detail = str(err_json["error"])
+                        except ValueError:
+                            pass
+                        raise OllamaModelError(
+                            f"Ollama rejected generate request for '{model}': {detail}"
+                        )
+
+                    async for line in response.aiter_lines():
+                        if not line.strip():
+                            continue
+                        try:
+                            payload = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(payload, dict) and payload.get("error"):
+                            raise OllamaModelError(
+                                f"Ollama stream error for '{model}': {payload['error']}"
+                            )
+                        chunk = payload.get("response") if isinstance(payload, dict) else None
+                        if isinstance(chunk, str) and chunk:
+                            yield {"type": "token", "token": chunk}
+
+                        if isinstance(payload, dict) and payload.get("done"):
+                            eval_count = payload.get("eval_count")
+                            prompt_eval_count = payload.get("prompt_eval_count")
+                            eval_duration_ns = payload.get("eval_duration") or 0
+                            total_duration_ns = payload.get("total_duration") or 0
+                            tok_per_sec = (
+                                round(float(eval_count) / (float(eval_duration_ns) / 1e9), 1)
+                                if eval_count and eval_duration_ns
+                                else None
+                            )
+                            yield {
+                                "type": "done",
+                                "stats": {
+                                    "eval_count": eval_count,
+                                    "prompt_eval_count": prompt_eval_count,
+                                    "eval_duration_ms": round(float(eval_duration_ns) / 1e6)
+                                    if eval_duration_ns
+                                    else None,
+                                    "total_duration_ms": round(float(total_duration_ns) / 1e6)
+                                    if total_duration_ns
+                                    else None,
+                                    "tokens_per_second": tok_per_sec,
+                                },
+                            }
+        except httpx.HTTPError as exc:
+            logger.error("Ollama streaming generate request failed at %s: %s", url, exc)
+            raise OllamaConnectionError(
+                f"Could not connect to Ollama at {self.base_url}: {exc}"
+            ) from exc
 
     @staticmethod
     def _extract_error_detail(response: httpx.Response) -> str:

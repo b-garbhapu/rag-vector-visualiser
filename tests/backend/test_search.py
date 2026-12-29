@@ -1,11 +1,13 @@
 import sys
 from pathlib import Path
+import pytest
 from fastapi.testclient import TestClient
 
 BACKEND_DIR = Path(__file__).resolve().parents[2] / "backend"
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.api import search as search_api  # noqa: E402
 from app.api.embeddings import get_ollama_service, get_vector_store  # noqa: E402
 from app.api.vectors import get_vector_projector  # noqa: E402
 from app.main import app  # noqa: E402
@@ -89,6 +91,11 @@ def _seed_store(tmp_path: Path) -> tuple[LocalNumpyVectorStore, VectorProjector]
     return store, projector
 
 
+@pytest.fixture(autouse=True)
+def _isolate_search_history(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(search_api, "_history_path", lambda: tmp_path / "search_history.json")
+
+
 def test_semantic_search_ranks_high_dim_similarity_and_projects_query(tmp_path: Path):
     store, projector = _seed_store(tmp_path)
     fake_ollama = _FakeOllamaService(query_vec=[0.98, 0.15, 0.0, 0.0])
@@ -150,8 +157,11 @@ def test_semantic_search_filters_by_document_and_min_similarity(tmp_path: Path):
         app.dependency_overrides.clear()
 
 
-def test_semantic_search_returns_404_and_503_errors(tmp_path: Path):
+def test_semantic_search_returns_404_and_503_errors(tmp_path: Path, monkeypatch):
+    from app.api import embeddings as embeddings_api
+
     store, projector = _seed_store(tmp_path)
+    monkeypatch.setattr(embeddings_api, "get_store_for_backend", lambda _backend: store)
     fake_ollama = _FakeOllamaService(fail_connect=True)
 
     app.dependency_overrides[get_vector_store] = lambda: store
@@ -170,5 +180,80 @@ def test_semantic_search_returns_404_and_503_errors(tmp_path: Path):
             json={"collection_name": "demo_col", "query": "hello"},
         )
         assert offline.status_code == 503
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_search_history_records_deletes_and_clears(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(search_api, "_history_path", lambda: tmp_path / "search_history.json")
+    store, projector = _seed_store(tmp_path)
+    fake_ollama = _FakeOllamaService(query_vec=[1.0, 0.0, 0.0, 0.0])
+
+    app.dependency_overrides[get_vector_store] = lambda: store
+    app.dependency_overrides[get_vector_projector] = lambda: projector
+    app.dependency_overrides[get_ollama_service] = lambda: fake_ollama
+    try:
+        client = TestClient(app)
+        assert client.get("/api/search/history").json() == {"entries": [], "total": 0}
+
+        r1 = client.post(
+            "/api/search",
+            json={
+                "collection_name": "demo_col",
+                "query": "first query",
+                "top_k": 2,
+                "search_mode": "vector",
+            },
+        )
+        assert r1.status_code == 200
+
+        r2 = client.post(
+            "/api/search",
+            json={
+                "collection_name": "demo_col",
+                "query": "cosine",
+                "top_k": 2,
+                "search_mode": "bm25",
+            },
+        )
+        assert r2.status_code == 200
+
+        hist = client.get("/api/search/history")
+        assert hist.status_code == 200
+        data = hist.json()
+        assert data["total"] == 2
+        assert data["entries"][0]["query"] == "cosine"
+        assert data["entries"][0]["search_mode"] == "bm25"
+        assert data["entries"][0]["query_point"] is not None
+        assert len(data["entries"][0]["hits"]) == 2
+        assert data["entries"][1]["query"] == "first query"
+
+        # Replaying a history entry should hydrate results from stored refs without calling Ollama
+        # and without creating a duplicate history entry.
+        fake_ollama.fail_connect = True
+        replay_id = data["entries"][0]["entry_id"]
+        replay = client.get(f"/api/search/history/{replay_id}/replay")
+        assert replay.status_code == 200
+        replay_body = replay.json()
+        assert replay_body["search"]["query"] == "cosine"
+        assert replay_body["search"]["search_mode"] == "bm25"
+        assert replay_body["search"]["query_point"] == data["entries"][0]["query_point"]
+        assert len(replay_body["search"]["results"]) == 2
+        assert (
+            replay_body["search"]["results"][0]["similarity_score"]
+            == data["entries"][0]["hits"][0]["similarity_score"]
+        )
+        assert replay_body["generated_answer"] is None
+        assert client.get("/api/search/history").json()["total"] == 2
+        fake_ollama.fail_connect = False
+
+        del_id = data["entries"][0]["entry_id"]
+        assert client.delete(f"/api/search/history/{del_id}").status_code == 200
+        after_one = client.get("/api/search/history").json()
+        assert after_one["total"] == 1
+        assert after_one["entries"][0]["query"] == "first query"
+
+        assert client.delete("/api/search/history").status_code == 200
+        assert client.get("/api/search/history").json() == {"entries": [], "total": 0}
     finally:
         app.dependency_overrides.clear()

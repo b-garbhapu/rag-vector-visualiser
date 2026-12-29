@@ -2,7 +2,10 @@ import type {
   AppConfigResponse,
   AppConfigUpdate,
   ChunkingStrategy,
+  ChunkSetDetailResponse,
+  ChunkSetListResponse,
   CollectionListResponse,
+  CollectionMetadata,
   DeleteCollectionDocumentResponse,
   DeleteDocumentResponse,
   DocumentChunksResponse,
@@ -13,12 +16,20 @@ import type {
   ExperimentRecord,
   GenerateEmbeddingsResponse,
   GenerateResponse,
+  GenerateStreamEvent,
   HealthResponse,
+  HistoryReplayResponse,
   OllamaStatusResponse,
   ProjectionAlgorithm,
   ProjectionResponse,
+  SearchHistoryResponse,
+  SearchMode,
   SearchResponse,
   VectorChunkDetailResponse,
+  VectorStoreBackend,
+  WikiEntry,
+  WikiTermsResponse,
+  WikiTermUpsert,
 } from '../types/api';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? '';
@@ -63,6 +74,8 @@ export function uploadDocument(params: {
   minTokens?: number;
   maxTokens?: number;
   overlap?: number;
+  embeddingModel?: string;
+  chunkSetLabel?: string;
 }): Promise<DocumentChunksResponse> {
   const formData = new FormData();
   formData.append('file', params.file);
@@ -76,6 +89,12 @@ export function uploadDocument(params: {
   if (params.overlap !== undefined) {
     formData.append('overlap', String(params.overlap));
   }
+  if (params.embeddingModel) {
+    formData.append('embedding_model', params.embeddingModel);
+  }
+  if (params.chunkSetLabel?.trim()) {
+    formData.append('chunk_set_label', params.chunkSetLabel.trim());
+  }
   return fetchJson<DocumentChunksResponse>('/api/documents/upload', {
     method: 'POST',
     body: formData,
@@ -86,6 +105,62 @@ export function deleteDocument(documentId: string): Promise<DeleteDocumentRespon
   return fetchJson<DeleteDocumentResponse>(`/api/documents/${documentId}`, {
     method: 'DELETE',
   });
+}
+
+export function listAllChunkSets(): Promise<ChunkSetListResponse> {
+  return fetchJson<ChunkSetListResponse>('/api/documents/chunk-sets');
+}
+
+export function listDocumentChunkSets(
+  documentId: string,
+): Promise<ChunkSetListResponse> {
+  return fetchJson<ChunkSetListResponse>(
+    `/api/documents/${encodeURIComponent(documentId)}/chunk-sets`,
+  );
+}
+
+export function getChunkSetDetail(
+  chunkSetId: string,
+): Promise<ChunkSetDetailResponse> {
+  return fetchJson<ChunkSetDetailResponse>(
+    `/api/documents/chunk-sets/${encodeURIComponent(chunkSetId)}`,
+  );
+}
+
+export function createChunkSet(params: {
+  documentId: string;
+  strategy: ChunkingStrategy;
+  minTokens?: number;
+  maxTokens?: number;
+  overlap?: number;
+  embeddingModel?: string;
+  label?: string;
+}): Promise<ChunkSetDetailResponse> {
+  return fetchJson<ChunkSetDetailResponse>(
+    `/api/documents/${encodeURIComponent(params.documentId)}/chunk-sets`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        strategy: params.strategy,
+        min_tokens: params.minTokens,
+        max_tokens: params.maxTokens,
+        overlap: params.overlap,
+        embedding_model: params.embeddingModel,
+        label: params.label,
+      }),
+    },
+  );
+}
+
+export function deleteChunkSet(
+  documentId: string,
+  chunkSetId: string,
+): Promise<{ deleted: boolean; chunk_set_id: string }> {
+  return fetchJson<{ deleted: boolean; chunk_set_id: string }>(
+    `/api/documents/${encodeURIComponent(documentId)}/chunk-sets/${encodeURIComponent(chunkSetId)}`,
+    { method: 'DELETE' },
+  );
 }
 
 export function listEmbeddingModels(): Promise<EmbeddingModelsResponse> {
@@ -99,8 +174,10 @@ export function listCollections(): Promise<CollectionListResponse> {
 export function generateEmbeddings(params: {
   model: string;
   documentIds?: string[];
+  chunkSetIds?: string[];
   collectionName?: string;
   createNewCollection?: boolean;
+  vectorBackend?: VectorStoreBackend;
 }): Promise<GenerateEmbeddingsResponse> {
   return fetchJson<GenerateEmbeddingsResponse>('/api/embeddings/generate', {
     method: 'POST',
@@ -108,8 +185,10 @@ export function generateEmbeddings(params: {
     body: JSON.stringify({
       model: params.model,
       document_ids: params.documentIds?.length ? params.documentIds : null,
+      chunk_set_ids: params.chunkSetIds?.length ? params.chunkSetIds : null,
       collection_name: params.collectionName?.trim() || null,
       create_new_collection: Boolean(params.createNewCollection),
+      vector_backend: params.vectorBackend ?? null,
     }),
   });
 }
@@ -120,6 +199,20 @@ export function deleteCollection(
   return fetchJson<{ deleted: boolean; collection_name: string }>(
     `/api/embeddings/collections/${encodeURIComponent(collectionName)}`,
     { method: 'DELETE' },
+  );
+}
+
+export function renameCollection(
+  oldName: string,
+  newName: string,
+): Promise<{ old_name: string; collection: CollectionMetadata }> {
+  return fetchJson<{ old_name: string; collection: CollectionMetadata }>(
+    `/api/embeddings/collections/${encodeURIComponent(oldName)}/rename`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ new_name: newName }),
+    },
   );
 }
 
@@ -165,6 +258,9 @@ export function searchVectors(params: {
   algorithm: ProjectionAlgorithm;
   dimensions: 2 | 3;
   documentIds?: string[];
+  minSimilarity?: number | null;
+  searchMode?: SearchMode;
+  hybridAlpha?: number;
 }): Promise<SearchResponse> {
   return fetchJson<SearchResponse>('/api/search', {
     method: 'POST',
@@ -176,7 +272,40 @@ export function searchVectors(params: {
       algorithm: params.algorithm,
       dimensions: params.dimensions,
       document_ids: params.documentIds?.length ? params.documentIds : null,
+      min_similarity:
+        params.minSimilarity && params.minSimilarity > 0
+          ? params.minSimilarity
+          : null,
+      search_mode: params.searchMode ?? 'vector',
+      hybrid_alpha: params.hybridAlpha ?? 0.7,
     }),
+  });
+}
+
+export function fetchSearchHistory(): Promise<SearchHistoryResponse> {
+  return fetchJson<SearchHistoryResponse>('/api/search/history');
+}
+
+export function replaySearchHistoryEntry(
+  entryId: string,
+): Promise<HistoryReplayResponse> {
+  return fetchJson<HistoryReplayResponse>(
+    `/api/search/history/${encodeURIComponent(entryId)}/replay`,
+  );
+}
+
+export function deleteSearchHistoryEntry(
+  entryId: string,
+): Promise<{ deleted: boolean; entry_id: string }> {
+  return fetchJson<{ deleted: boolean; entry_id: string }>(
+    `/api/search/history/${encodeURIComponent(entryId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export function clearSearchHistory(): Promise<{ cleared: boolean }> {
+  return fetchJson<{ cleared: boolean }>('/api/search/history', {
+    method: 'DELETE',
   });
 }
 
@@ -186,6 +315,15 @@ export function generateRagAnswer(params: {
   llmModel: string;
   topK?: number;
   chunkIds?: string[];
+  minSimilarity?: number;
+  recordHistory?: boolean;
+  historyEntryId?: string | null;
+  searchMode?: SearchMode;
+  hybridAlpha?: number;
+  algorithm?: ProjectionAlgorithm;
+  dimensions?: 2 | 3;
+  queryPoint?: { x: number; y: number; z: number | null };
+  hits?: { chunk_id: string; rank: number; similarity_score: number }[];
 }): Promise<GenerateResponse> {
   return fetchJson<GenerateResponse>('/api/generate', {
     method: 'POST',
@@ -196,8 +334,100 @@ export function generateRagAnswer(params: {
       llm_model: params.llmModel,
       top_k: params.topK ?? 5,
       chunk_ids: params.chunkIds?.length ? params.chunkIds : null,
+      min_similarity:
+        params.minSimilarity && params.minSimilarity > 0
+          ? params.minSimilarity
+          : null,
+      record_history: params.recordHistory ?? false,
+      history_entry_id: params.historyEntryId ?? null,
+      search_mode: params.searchMode ?? 'vector',
+      hybrid_alpha: params.hybridAlpha ?? 0.7,
+      algorithm: params.algorithm ?? 'pca',
+      dimensions: params.dimensions ?? 2,
+      query_point: params.queryPoint ?? null,
+      hits: params.hits ?? null,
     }),
   });
+}
+
+export async function streamRagAnswer(
+  params: {
+    collectionName: string;
+    query: string;
+    llmModel: string;
+    topK?: number;
+    chunkIds?: string[];
+    minSimilarity?: number;
+    recordHistory?: boolean;
+    historyEntryId?: string | null;
+    searchMode?: SearchMode;
+    hybridAlpha?: number;
+    algorithm?: ProjectionAlgorithm;
+    dimensions?: 2 | 3;
+    queryPoint?: { x: number; y: number; z: number | null };
+    hits?: { chunk_id: string; rank: number; similarity_score: number }[];
+  },
+  onEvent: (event: GenerateStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await fetch(`${API_BASE_URL}/api/generate/stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal,
+    body: JSON.stringify({
+      collection_name: params.collectionName,
+      query: params.query,
+      llm_model: params.llmModel,
+      top_k: params.topK ?? 5,
+      chunk_ids: params.chunkIds?.length ? params.chunkIds : null,
+      min_similarity:
+        params.minSimilarity && params.minSimilarity > 0
+          ? params.minSimilarity
+          : null,
+      record_history: params.recordHistory ?? false,
+      history_entry_id: params.historyEntryId ?? null,
+      search_mode: params.searchMode ?? 'vector',
+      hybrid_alpha: params.hybridAlpha ?? 0.7,
+      algorithm: params.algorithm ?? 'pca',
+      dimensions: params.dimensions ?? 2,
+      query_point: params.queryPoint ?? null,
+      hits: params.hits ?? null,
+    }),
+  });
+
+  if (!response.ok) {
+    throw new Error(await parseError(response));
+  }
+  if (!response.body) {
+    throw new Error('Streaming response body is unavailable.');
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const frames = buffer.split('\n\n');
+    buffer = frames.pop() ?? '';
+
+    for (const frame of frames) {
+      const line = frame
+        .split('\n')
+        .find((l) => l.startsWith('data: '));
+      if (!line) continue;
+      const jsonStr = line.slice(6).trim();
+      if (!jsonStr) continue;
+      try {
+        onEvent(JSON.parse(jsonStr) as GenerateStreamEvent);
+      } catch {
+        // Ignore malformed SSE chunk
+      }
+    }
+  }
 }
 
 export function listExperiments(): Promise<ExperimentListResponse> {
@@ -245,6 +475,12 @@ export function deleteExperiment(
 
 export function compareExperiments(params: {
   experimentIds: string[];
+  collectionNames?: string[];
+  targets?: Array<{
+    collectionName: string;
+    searchMode: SearchMode;
+    hybridAlpha: number;
+  }>;
   query: string;
   topK?: number;
   llmModel?: string;
@@ -254,6 +490,12 @@ export function compareExperiments(params: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       experiment_ids: params.experimentIds,
+      collection_names: params.collectionNames ?? [],
+      targets: (params.targets ?? []).map((t) => ({
+        collection_name: t.collectionName,
+        search_mode: t.searchMode,
+        hybrid_alpha: t.hybridAlpha,
+      })),
       query: params.query,
       top_k: params.topK ?? null,
       llm_model: params.llmModel?.trim() || null,
@@ -272,5 +514,35 @@ export function updateConfig(
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
+  });
+}
+
+export function fetchWikiTerms(): Promise<WikiTermsResponse> {
+  return fetchJson<WikiTermsResponse>('/api/wiki');
+}
+
+export function upsertWikiTerm(
+  key: string,
+  payload: WikiTermUpsert,
+): Promise<WikiEntry> {
+  return fetchJson<WikiEntry>(`/api/wiki/${encodeURIComponent(key)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteWikiTerm(
+  key: string,
+): Promise<{ deleted: boolean; key: string }> {
+  return fetchJson<{ deleted: boolean; key: string }>(
+    `/api/wiki/${encodeURIComponent(key)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export function resetWikiTerms(): Promise<WikiTermsResponse> {
+  return fetchJson<WikiTermsResponse>('/api/wiki/reset', {
+    method: 'POST',
   });
 }

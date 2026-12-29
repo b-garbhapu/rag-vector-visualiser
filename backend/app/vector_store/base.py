@@ -88,3 +88,9 @@ class VectorStore(ABC):
         self, collection_name: str, document_id: str
     ) -> CollectionMetadata | None:
         """Remove all vectors belonging to document_id; delete collection if empty."""
+
+    @abstractmethod
+    def rename_collection(
+        self, collection_name: str, new_name: str
+    ) -> CollectionMetadata:
+        """Rename an existing collection while preserving all vectors and metadata."""
